@@ -10,6 +10,7 @@ import {
   ropeStep,
   type TrailPt,
 } from "./stroke-smoothing";
+import { HOLD_MS, HOLD_PX } from "./straight-line";
 
 export interface InputPoint {
   x: number;
@@ -35,6 +36,8 @@ export interface InputOptions {
   /** How far apart (canvas px) two points may be before points are filled in between
    *  (`interpolationSpacing` of the zoom); `INTERPOLATION_THRESHOLD` by default. */
   interpolationPx?: () => number;
+  /** The pen has rested (within `HOLD_PX`) for `HOLD_MS`, still down: once per rest. */
+  onHold?: () => void;
 }
 
 /** Max distance (canvas px) between consecutive points before we interpolate */
@@ -83,6 +86,10 @@ export function setupInput(
   let stillAt = { x: 0, y: 0 };
   let stillSince = 0;
   let catchUpFrame = 0;
+  // Where the pen came to rest for `onHold`, when, and whether this rest has been reported.
+  let holdAt = { x: 0, y: 0 };
+  let holdSince = 0;
+  let held = false;
 
   function trailPush(p: TrailPt) {
     const last = trail[trail.length - 1];
@@ -159,6 +166,9 @@ export function setupInput(
     penEvent = e;
     stillAt = { ...rope };
     stillSince = e.timeStamp;
+    holdAt = { ...rope };
+    holdSince = e.timeStamp;
+    held = false;
     trail = [];
     trailLen = 0;
     trailPush({ ...rope, pressure: pressureOf(e), t: e.timeStamp });
@@ -181,6 +191,11 @@ export function setupInput(
       // Stream: the brush moves only once the string is taut; while it's slack there is no new
       // point (the pen's pressure then is dropped with it).
       const now = { x: ce.clientX, y: ce.clientY };
+      if (Math.hypot(now.x - holdAt.x, now.y - holdAt.y) > HOLD_PX) {
+        holdAt = now;
+        holdSince = ce.timeStamp;
+        held = false;
+      }
       if (Math.hypot(now.x - stillAt.x, now.y - stillAt.y) > STILL_PX) {
         // Setting off after a pause: if the frame loop hasn't caught up (frames late or not
         // running), finish it now — to where the pen came to rest, before this new point joins the
@@ -232,10 +247,15 @@ export function setupInput(
   function catchUp(now: number) {
     if (!isDrawing || !rope || !penEvent) return;
     catchUpFrame = requestAnimationFrame(catchUp);
-    if (now - stillSince < PAUSE_MS) return;
-    const before = currentPoints.length;
-    catchUpAlongTrail();
-    if (currentPoints.length !== before) onStroke(currentPoints, false);
+    if (now - stillSince >= PAUSE_MS) {
+      const before = currentPoints.length;
+      catchUpAlongTrail();
+      if (currentPoints.length !== before) onStroke(currentPoints, false);
+    }
+    if (!held && now - holdSince >= HOLD_MS) {
+      held = true;
+      options?.onHold?.();
+    }
   }
 
   function addPoint(pt: InputPoint) {

@@ -96,6 +96,26 @@
 
       <label
         class="flex cursor-pointer items-start gap-2 text-xs text-text-secondary"
+        title="Draw a roughly straight stroke and hold still before lifting to make it a line"
+      >
+        <input
+          type="checkbox"
+          class="mt-0.5 accent-accent"
+          checked={app.holdLine}
+          onchange={(e) => {
+            app.holdLine = e.currentTarget.checked;
+            onChange();
+          }}
+        />
+        <span>
+          <span class="text-text">Hold for a straight line</span><br />
+          A roughly straight stroke held still for half a second becomes a line; undo brings the stroke
+          back. Shift + drag draws a line either way.
+        </span>
+      </label>
+
+      <label
+        class="flex cursor-pointer items-start gap-2 text-xs text-text-secondary"
         title="Keep layers at the screen's pixel density: sharper when zoomed in, 4× the memory"
       >
         <input

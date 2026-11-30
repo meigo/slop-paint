@@ -154,7 +154,33 @@ export class StrokeBackup {
     }
   }
 
-  /** The kept tiles that changed, both sides; lets the rest go. */
+  /** Write the kept pixels back: every tile, or those `rects` (canvas px) reach. A tile that
+   *  `under` kept too is put back as IT has it — the line replacing a freehand stroke is drawn over
+   *  the pixels from before that stroke, though its undo step goes back to the stroke. */
+  putBack(rects: readonly PixelRect[] | null, under?: StrokeBackup) {
+    const { width, height } = this.layer.canvas;
+    const keys = new Set<number>();
+    if (!rects) for (const key of this.tiles.keys()) keys.add(key);
+    for (const rect of rects ?? []) {
+      const span = tileSpan(rect, width, height);
+      if (!span) continue;
+      for (let ty = span.ty0; ty < span.ty1; ty++)
+        for (let tx = span.tx0; tx < span.tx1; tx++) keys.add(ty * span.across + tx);
+    }
+    for (const key of keys) {
+      const t = under?.tiles.get(key) ?? this.tiles.get(key);
+      if (t) this.layer.ctx.putImageData(t.was, t.r.x, t.r.y);
+    }
+  }
+
+  /** A backup of the same tiles as they are NOW. */
+  again(): StrokeBackup {
+    const next = new StrokeBackup(this.layer);
+    for (const { r } of this.tiles.values()) next.keep(r);
+    return next;
+  }
+
+  /** The kept tiles that changed, both sides. */
   changed(): Tile[] {
     const out: Tile[] = [];
     for (const { r, was } of this.tiles.values()) {
@@ -168,7 +194,6 @@ export class StrokeBackup {
         }
       }
     }
-    this.tiles.clear();
     return out;
   }
 }

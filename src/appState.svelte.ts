@@ -54,6 +54,8 @@ interface AppStateShape {
   spineTools: boolean;
   /** Settings: each brush type keeps its own colour (`switchType`'s `withColour`). Off by default. */
   colourPerType: boolean;
+  /** Settings: a straight stroke held still at its end becomes a line. */
+  holdLine: boolean;
   /** Settings: keep layers at the screen's pixel density (2× on Retina/iPad, 4× the memory) rather
    *  than at document pixels. Saves and exports are document pixels either way. */
   hiResLayers: boolean;
@@ -134,6 +136,7 @@ export const app: AppStateShape = $state({
   selectShape: "rect",
   spineTools: true,
   colourPerType: false,
+  holdLine: true,
   // Off on iPad: 40 layers at 2× (1.2 GB) got blanked in the background.
   hiResLayers:
     typeof navigator === "undefined" ||
