@@ -40,6 +40,12 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 - **Stream** steadies the line like a lazy brush: it trails the pen on a string, so small wobbles
   never reach it, and the same on any device and at any zoom. Pause at a corner and the line turns
   there; lift and it finishes in a smooth curve to the pen
+- **Straight lines:** draw a roughly straight stroke and hold still for half a second before lifting —
+  it becomes a line whose end follows the pen until you lift. Its thickness keeps the pressure you
+  drew with, and it snaps to horizontal, vertical and 45° when within 3°. Undo brings the drawn stroke
+  back, a second undo removes it. Curves stay as drawn. Off: **Edit ▸ Settings ▸ Hold for a straight
+  line**. With a keyboard, **Shift + drag** draws a line at once. Brush and eraser, every brush type;
+  not Blend
 - **Smooth** (Smooth brush) rounds out wobble in the stroke's path with no lag; **Sharp corners
   where you pause** is an option, off by default for the rounded look
 - Brush and eraser keep their own size, opacity, smoothing, stream, Press and brush type
@@ -239,6 +245,7 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 | B / E / J / S / L / V / G / I | Brush / eraser / blend / select / lasso select / move / fill / eyedropper |
 | X (hold)                      | Temporary eraser                                                          |
 | [ / ]                         | Smaller / larger brush (by about a tenth of the size)                     |
+| Shift+drag                    | Straight line (brush, eraser)                                             |
 | Ctrl+Z / Ctrl+Shift+Z         | Undo / redo                                                               |
 | Ctrl+C / Ctrl+X / Ctrl+V      | Copy / cut / paste                                                        |
 | Delete or Backspace           | Clear the selection                                                       |

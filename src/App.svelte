@@ -14,10 +14,21 @@
   import type { PressureCurve } from "./pressure-curve";
   import { dragBlock } from "./lib/layer-drop";
   import { drawInkStroke } from "./ink-brush";
-  import { drawDryStroke } from "./dry-brush";
+  import { drawDryStroke, rng } from "./dry-brush";
   import { drawWatercolorStroke } from "./watercolor-brush";
   import { drawCalligraphyStroke, nibSemiAxes } from "./calligraphy-brush";
-  import { drawStampStrokeIncremental, resetStampState } from "./stamp-brush";
+  import { drawStampStrokeIncremental, resetStampState, rewindStamps } from "./stamp-brush";
+  import {
+    HOLD_PX,
+    LOCK_PX,
+    isStraight,
+    linePoints,
+    pressureProfile,
+    snapEnd,
+    withoutRest,
+  } from "./straight-line";
+  import { strokeSeed } from "./wobble";
+  import type { BrushType } from "./brush-textures";
   import { drawBlendStrokeIncremental, resetBlendState } from "./blend-brush";
   import {
     LayerManager,
@@ -319,6 +330,16 @@
     /** `curvedFrom`'s points through `curve`, so far (`curvedPoints`). */
     curved: InputPoint[];
     curvedFrom: InputPoint[] | null;
+    line: LineState | null;
+  };
+  /** A stroke drawn as a straight line (see `straight-line.ts`), from its first point to the pen. */
+  type LineState = {
+    /** The pressure spread along it; null: whatever the press has had so far (Shift + drag). */
+    profile: number[] | null;
+    /** Where the stroke was held: the end stays there until the pen leaves it. Null once it has. */
+    heldAt: { x: number; y: number } | null;
+    /** The pixels from before the freehand stroke the line replaces (its own undo step). */
+    under?: StrokeBackup;
   };
   let gesture: Gesture | null = null;
 
@@ -394,6 +415,8 @@
   /** How many points the stamp/Blend stroke had at its last draw: the next draw's screen box
    *  starts one before (a stamp can land anywhere along the segment from there). */
   let stampDrawnTo = 0;
+  /** The parts of the layer (canvas px) a straight line of stamps covered at its last draw. */
+  let lineRects: PxRect[] = [];
   /** Everything the open stroke has touched (document units): the undo step compares only there. */
   let strokeArea: Box | null = null;
 
@@ -627,6 +650,7 @@
     selectShape?: SelectShape;
     spineTools?: boolean;
     colourPerType?: boolean;
+    holdLine?: boolean;
     hiResLayers?: boolean;
     fillEnclosedGap?: number;
     fillColor?: string;
@@ -701,6 +725,7 @@
       selectShape: app.selectShape,
       spineTools: app.spineTools,
       colourPerType: app.colourPerType,
+      holdLine: app.holdLine,
       hiResLayers: app.hiResLayers,
       fillEnclosedGap: app.fillEnclosedGap,
       layerPanelWidth: app.layerPanelWidth,
@@ -768,6 +793,7 @@
         app.fillSettings.softEdge = Math.max(0, Math.min(MAX_SOFT_EDGE, data.fillSoftEdge));
       if (typeof data.keepProportions === "boolean") app.keepProportions = data.keepProportions;
       if (typeof data.spineTools === "boolean") app.spineTools = data.spineTools;
+      if (typeof data.holdLine === "boolean") app.holdLine = data.holdLine;
       if (typeof data.colourPerType === "boolean") app.colourPerType = data.colourPerType;
       if (typeof data.hiResLayers === "boolean") app.hiResLayers = data.hiResLayers;
       if (data.fillEnclosedGap != null) app.fillEnclosedGap = clampGap(data.fillEnclosedGap);
@@ -1611,6 +1637,58 @@
     runGesture(g, rawPoints, done);
   }
 
+  /** The pen rests mid-stroke: a roughly straight stroke is finished as drawn — its own undo step —
+   *  and the rest of the press draws a straight line in its place, its end following the pen. */
+  function holdStroke() {
+    const g = gesture;
+    if (!g?.stroke || g.kind !== "brush" || g.stroke.kind === "blend" || g.line) return;
+    if (!app.holdLine || !layers || !strokeBackup || viewport.zoom <= 0) return;
+    const px = 1 / viewport.zoom;
+    const points = g.points;
+    if (!isStraight(points, px)) return;
+    const { layer, kind, settings, sizeRange } = g.stroke;
+    const profile = pressureProfile(curvedPoints(g, points));
+    const pad = strokePad(widthRange(settings.size, sizeRange).max);
+    const under = strokeBackup;
+    runGesture(g, kind === "ink" ? withoutRest(points, HOLD_PX * px) : points, true);
+    strokeBackup = under.again();
+    under.putBack(null);
+    // The copy is the layer's size already, so it can't be refused; frozen paint goes out of it.
+    if (preStrokeCanvas && isFullRedraw(kind)) saveLayerToCanvas(layer);
+    frozenTo = 0;
+    strokeBox = pointsBox(points, pad); // the line's first frame redraws where the stroke was
+    layers.setLiveLayer(layer.id);
+    const last = points[points.length - 1];
+    g.line = { profile, heldAt: { x: last.x, y: last.y }, under };
+    flashStatus("Straight line — move to aim it; undo brings the stroke back");
+    runGesture(g, points, false);
+  }
+
+  /** The straight line a press draws now, as stroke points. */
+  function lineOf(g: Gesture, line: LineState, rawPoints: InputPoint[]): InputPoint[] {
+    const curved = curvedPoints(g, rawPoints);
+    const pen = rawPoints[rawPoints.length - 1];
+    const held = line.heldAt;
+    if (held && Math.hypot(pen.x - held.x, pen.y - held.y) * viewport.zoom > LOCK_PX)
+      line.heldAt = null;
+    const end = snapEnd(curved[0], line.heldAt ?? pen);
+    const profile = line.profile ?? pressureProfile(curved);
+    return linePoints(curved[0], end, profile, interpolationSpacing(viewport.zoom));
+  }
+
+  /** The brushes that redraw the whole stroke each frame from a pre-stroke copy; the stamp tips and
+   *  Blend draw incrementally. A per-segment redraw would re-composite each overlap and harden the
+   *  antialiased edges (see the engines' own notes). */
+  function isFullRedraw(kind: BrushKind): boolean {
+    return (
+      kind === "smooth" ||
+      kind === "ink" ||
+      kind === "calligraphy" ||
+      kind === "dry" ||
+      kind === "watercolor"
+    );
+  }
+
   /** Who owns a new press, and a stroke's setup. A refused press is "none" to its release. */
   function startGesture(rawPoints: InputPoint[]): Gesture {
     const g: Gesture = {
@@ -1620,6 +1698,7 @@
       stroke: null,
       curved: [],
       curvedFrom: null,
+      line: null,
     };
     const tool = app.currentTool;
     if (tool === "eyedropper") g.kind = "eyedropper";
@@ -1660,6 +1739,7 @@
           pauseRadius: viewport.zoom > 0 ? STILL_PX / viewport.zoom : undefined,
         },
       };
+      if (selection?.shiftHeld && tool !== "blend") g.line = { profile: null, heldAt: null };
     }
     return g;
   }
@@ -1694,7 +1774,7 @@
   }
 
   function runGesture(g: Gesture, rawPoints: InputPoint[], done: boolean) {
-    const points = curvedPoints(g, rawPoints);
+    const points = g.line ? lineOf(g, g.line, rawPoints) : curvedPoints(g, rawPoints);
 
     // Eyedropper: reads the composite, so it ignores the active layer's lock.
     // Picks on RELEASE — drag to slide the sample point out from under the pen tip.
@@ -1727,7 +1807,7 @@
       return;
     }
 
-    const press = points.length === 1 && !done;
+    const press = rawPoints.length === 1 && !done;
     if (g.kind === "none") {
       // Outline is driven from the toolbar; a canvas press only (re)starts a preview when none is
       // live (entering refused on a locked or empty layer, then the artist switched layers).
@@ -1870,16 +1950,7 @@
     // Brush stroke
     if (!g.stroke) return;
     const { kind, sizeRange, settings: strokeSettings } = g.stroke;
-    // smooth / ink / calligraphy / dry / watercolor redraw the whole stroke each frame from a
-    // pre-stroke copy;
-    // the stamp tips and Blend draw incrementally. A per-segment redraw would re-composite each overlap and
-    // harden the antialiased edges (see the engines' own notes).
-    const fullRedraw =
-      kind === "smooth" ||
-      kind === "ink" ||
-      kind === "calligraphy" ||
-      kind === "dry" ||
-      kind === "watercolor";
+    const fullRedraw = isFullRedraw(kind);
     function drawFullStroke(
       ctx: CanvasRenderingContext2D,
       pts: InputPoint[],
@@ -1944,6 +2015,7 @@
       const canFreeze =
         (kind === "ink" || kind === "calligraphy") &&
         strokeSettings.opacity >= 100 &&
+        !g.line && // none of a line is settled: its end moves all of it
         !(import.meta.env.DEV && (window as unknown as { slopNoFreeze?: boolean }).slopNoFreeze);
       if (!canFreeze || !preStrokeCanvas) return;
       // Travel, not raw path length: a resting pen's jitter would "travel" the margin standing
@@ -1962,7 +2034,45 @@
       frozenTo = i;
     }
 
+    /** A straight line of stamps, whole: last frame's put back and this one's drawn. Tile by tile
+     *  along the line, not its box — a long diagonal's box is most of the page. Returns the part
+     *  to redraw on screen. */
+    function drawStampLine(pts: InputPoint[]): Box | null {
+      if (!strokeBackup) return null;
+      const { width: w, height: h } = layer.canvas;
+      const rects: PxRect[] = [];
+      for (let i = 0; i < pts.length; i += 8) {
+        const b = pointsBox(pts.slice(i, i + 9), pad);
+        const r = b && deviceRect(b, w / layers.docWidth, w, h);
+        if (r) rects.push(r);
+      }
+      strokeBackup.putBack(lineRects, g.line?.under);
+      for (const r of rects) strokeBackup.keep(r);
+      lineRects = rects;
+      const own = pointsBox(pts, pad);
+      const frame = unionBox(strokeBox, own);
+      strokeBox = own;
+      strokeArea = unionBox(strokeArea, frame);
+      rewindStamps();
+      layer.ctx.save();
+      try {
+        selection?.applyClip(layer.ctx);
+        drawStampStrokeIncremental(
+          layer.ctx,
+          pts,
+          { ...strokeSettings, brushType: kind as BrushType },
+          sizeRange,
+          undefined,
+          rng(strokeSeed(pts[0])),
+        );
+      } finally {
+        layer.ctx.restore();
+      }
+      return frame;
+    }
+
     if (press) {
+      lineRects = [];
       if (fullRedraw && !saveLayerToCanvas(layer)) {
         g.kind = "none"; // the rest of the press is ignored
         g.stroke = null;
@@ -2009,6 +2119,32 @@
         });
       }
     } else {
+      if (g.line && !done) {
+        // Once a frame, as the full redraw above.
+        const alreadyScheduled = smoothPendingPoints !== null;
+        smoothPendingPoints = points;
+        if (alreadyScheduled) return;
+        requestAnimationFrame(() => {
+          const latest = smoothPendingPoints;
+          smoothPendingPoints = null;
+          if (!latest || !layers) return;
+          const box = drawStampLine(latest);
+          if (box) layers.composite(box);
+        });
+        return;
+      }
+      if (g.line) {
+        smoothPendingPoints = null;
+        drawStampLine(points);
+        strokeBox = null;
+        endStrokeComposite();
+        if (strokeBackup) {
+          pushStrokeEdit(layers, strokeBackup);
+          strokeBackup = null;
+        }
+        bumpPixelVersion(layer.id, strokeAreaPx(layer));
+        return;
+      }
       // Stamp engine: incremental, only draws new points
       const drawn = pointsBox(points, pad, stampDrawnTo - 1);
       const { width: lw, height: lh } = layer.canvas;
@@ -2023,7 +2159,7 @@
           drawStampStrokeIncremental(
             layer.ctx,
             points,
-            { ...strokeSettings, brushType: kind },
+            { ...strokeSettings, brushType: kind as BrushType },
             sizeRange,
           );
         }
@@ -4510,14 +4646,16 @@
         // Streamline is a brush preference, so it follows the press's gesture, not the tool: on
         // select and lasso, or a reference's handles dragged under Brush, it made handles trail
         // the Pencil and stop short of the lift.
-        streamline: () => (gesture?.kind === "brush" ? app.streamline / 100 : 0),
+        streamline: () => (gesture?.kind === "brush" && !gesture.line ? app.streamline / 100 : 0),
         // Sparse input is filled in every 4 px ON SCREEN when zoomed out (4 document px at 100%
         // and above, as before): by document px a stroke on a large page seen whole got ~3× the
         // points.
         interpolationPx: () => interpolationSpacing(viewport.zoom),
+        onHold: holdStroke,
         // The stamp tips follow the points exactly, so they always get a short string
         // (STAMP_MIN_ROPE_PX): at Stream 0 a thin Pencil line came out stepped on iPad.
         minRopePx: () => {
+          if (gesture?.line) return 0; // a straight line's end is at the pen
           const k = gesture?.stroke?.kind;
           return k === "pencil" || k === "charcoal" || k === "airbrush" || k === "blend"
             ? STAMP_MIN_ROPE_PX

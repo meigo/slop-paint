@@ -372,6 +372,124 @@ async function main(page) {
     ];
   });
 
+  await step(async () => {
+    // A slightly bowed stroke held at its end turns straight, its end then follows the pen; undo
+    // gives the bowed stroke back, a second undo takes it away. The same with Stream and frozen
+    // paint's brushes: what's read is the bow's middle (off the line) and the line's.
+    const select = page
+      .locator("select")
+      .filter({ has: page.locator('option[value="calligraphy"]') });
+    const size = { x: 0.66, w: 0.28 };
+    const bowed = (t) => at(size.x + size.w * t, 0.4 - 0.022 * Math.sin(t * Math.PI));
+    const bow = rect(0.79, 0.365, 0.02, 0.018);
+    const straight = rect(0.79, 0.393, 0.02, 0.014);
+    const aimed = rect(0.79, 0.47, 0.02, 0.06);
+    const dark = async () =>
+      (await Promise.all([bow, straight, aimed].map(pixels))).map((p) => p.dark);
+    const results = [];
+    for (const kind of brushTypes) {
+      await select.selectOption(kind);
+      await page.waitForTimeout(100);
+      const clean = await dark();
+      // Long enough for Ink and Calligraphy to freeze their settled part (FREEZE_STEP).
+      const frozen = kind === "ink" || kind === "calligraphy";
+      const steps = pathSteps("pen", 2, bowed, frozen ? { n: 600, wait: 2 } : { n: 40, wait: 5 });
+      const up = steps.pop();
+      // Held, a lift slide of a few px: the line ends where it was held.
+      await gesture([
+        ...steps,
+        { ...up, type: "move", p: 0.6, wait: 10 },
+        { ...up, x: up.x + 4, wait: 750 },
+      ]);
+      await page.waitForTimeout(200);
+      const line = await dark();
+      await undo();
+      await page.waitForTimeout(150);
+      const free = await dark();
+      await undo();
+      await page.waitForTimeout(150);
+      const gone = await dark();
+      // Held, then aimed 0.2 of the page lower: the line's middle is 0.1 lower.
+      const end = at(size.x + size.w, 0.6);
+      await gesture([
+        ...steps,
+        { ...up, type: "move", x: up.x, y: (up.y + end.y) / 2, p: 0.6, wait: 750 },
+        { ...up, type: "move", ...end, p: 0.6, wait: 60 },
+        { ...up, ...end, wait: 60 },
+      ]);
+      await page.waitForTimeout(200);
+      const aim = await dark();
+      await undo();
+      await undo();
+      await page.waitForTimeout(150);
+      const end2 = await dark();
+      results.push({
+        kind,
+        ok:
+          line[0] === clean[0] &&
+          line[1] > clean[1] &&
+          free[0] > clean[0] &&
+          String(gone) === String(clean) &&
+          aim[2] > clean[2] &&
+          aim[0] === clean[0] &&
+          aim[1] === clean[1] && // no line left behind from where it was held
+          String(end2) === String(clean),
+        text: [clean, line, free, gone, aim, end2].map((d) => d.join("/")).join(" "),
+      });
+    }
+    await select.selectOption("smooth");
+    const bad = results.filter((r) => !r.ok);
+    return [
+      bad.length === 0,
+      `[sim] a held straight stroke becomes a line that follows the pen, undone to the stroke and then to nothing, with every brush type${bad.map((b) => ` — ${b.kind}: ${b.text}`).join("")}`,
+      "hold-line",
+    ];
+  });
+
+  await step(async () => {
+    // Shift + drag: straight from the press, one step. A curve and a hold off it stay freehand.
+    const select = page
+      .locator("select")
+      .filter({ has: page.locator('option[value="calligraphy"]') });
+    const arc = (t) => at(0.66 + 0.28 * t, 0.5 - 0.15 * Math.sin(t * Math.PI));
+    const top = rect(0.78, 0.32, 0.04, 0.06);
+    const base = rect(0.78, 0.47, 0.04, 0.06);
+    const dark = async () => (await Promise.all([top, base].map(pixels))).map((p) => p.dark);
+    const out = [];
+    for (const kind of ["ink", "pencil"]) {
+      await select.selectOption(kind);
+      const clean = await dark();
+      const steps = pathSteps("pen", 2, arc, { n: 40, wait: 5 });
+      steps[steps.length - 1].wait = 750;
+      await gesture(steps);
+      await page.waitForTimeout(200);
+      const curve = await dark();
+      await undo();
+      await page.keyboard.down("Shift");
+      await gesture(steps);
+      await page.keyboard.up("Shift");
+      await page.waitForTimeout(200);
+      const line = await dark();
+      await undo();
+      await page.waitForTimeout(150);
+      const gone = await dark();
+      out.push([clean, curve, line, gone]);
+    }
+    await select.selectOption("smooth");
+    return [
+      out.every(
+        ([c, curve, l, g]) =>
+          curve[0] > c[0] &&
+          curve[1] === c[1] &&
+          l[0] === c[0] &&
+          l[1] > c[1] &&
+          String(g) === String(c),
+      ),
+      `[sim] a held curve stays a curve; Shift + drag draws a line in one step (${JSON.stringify(out)})`,
+      "shift-line",
+    ];
+  });
+
   // ---------------------------------------------------------------------- finger gestures
   const fingers = (k, id, c) =>
     Array.from({ length: k }, (_, i) => ({ id: id + i, x: c.x + i * 60, y: c.y }));

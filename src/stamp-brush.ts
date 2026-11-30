@@ -140,9 +140,15 @@ let tintedType: BrushType | null = null;
 let tintedGrain = 1;
 let tintedTexture: string | undefined;
 
-export function resetStampState() {
+/** The next draw starts the stroke over, with the same tip: a straight line is drawn whole each
+ *  frame. */
+export function rewindStamps() {
   lastStampCount = 0;
   sinceLastStamp = 0;
+}
+
+export function resetStampState() {
+  rewindStamps();
   tintedTip = null;
 }
 
@@ -198,7 +204,8 @@ function getTintedTip(
 
 /**
  * Draw new stamps incrementally onto ctx.
- * Call resetStampState() at stroke start.
+ * Call resetStampState() at stroke start. `random` turns the stamps: a straight line, redrawn whole
+ * each frame, passes a seeded one so its grain holds still.
  */
 export function drawStampStrokeIncremental(
   ctx: CanvasRenderingContext2D,
@@ -206,6 +213,7 @@ export function drawStampStrokeIncremental(
   settings: StampBrushSettings,
   sizeRange: number = 1.0,
   spacing: number = 0.15,
+  random: () => number = Math.random,
 ) {
   if (points.length === 0) return;
 
@@ -236,7 +244,7 @@ export function drawStampStrokeIncremental(
       // land in the same place each time and line up into rows along the stroke (Charcoal showed
       // it most). Turned about the stamp's centre via the transform: the layer's own (`m`) times
       // a translate to (x, y) and a rotation — cheaper than save/translate/rotate/restore.
-      const t = Math.random() * Math.PI * 2;
+      const t = random() * Math.PI * 2;
       const cos = Math.cos(t);
       const sin = Math.sin(t);
       ctx.setTransform(

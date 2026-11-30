@@ -160,6 +160,7 @@ user says so. Keep README.md current with every user-visible change.
 - Stream: a rope of up to 40 SCREEN px applied to client coords in `input.ts`; catch-up via `catchUpPath` on pause (`PAUSE_MS`, `STILL_PX`), late frames and lift. Rope points take the pressure (`trailPressureAt`) and TIME (`trailTimeAt`) the pen had there. At Stream 0 no catch-up — except stamp brushes, which always get `STAMP_MIN_ROPE_PX`. A resting pen still adds points (Ink's Pool needs them); `smoothPath` collapses identical runs
 - Smooth: arc-length path averaging over up to 32 screen px, narrowing to the ends; Sharp corners (off by default) smooths leg by leg between pauses (`pauseBreaks`). pf `smoothing` fixed at 0.5
 - Which setting applies to which brush type is listed in `docs/NOTES.md`; Blend's Opacity is labelled Strength
+- Straight lines (`straight-line.ts`, pure, tested): a roughly straight stroke held `HOLD_MS` at its end (`onHold` in `input.ts` → `holdStroke`) is finished as its own undo step, then `gesture.line` draws the line in its place until the lift (a second step); Shift at the press draws one from the start (one step). The line is drawn over the pixels from BEFORE the freehand stroke (`LineState.under`, `StrokeBackup.putBack`) while its own backup holds the freehand ones; the pre-stroke copy is re-taken (frozen paint). Lines never freeze, bypass Stream, keep the first point (noise seed) and redraw whole; stamps tile by tile with a seeded `random`. Not Blend; `app.holdLine`
 - The eraser's Opacity works for every type
 - Colour and draw-behind are shared by brush and eraser; Fill has its own colour/opacity (`app.fillColor` / `fillOpacity`)
 
@@ -291,4 +292,4 @@ user says so. Keep README.md current with every user-visible change.
 
 ## Settings Persistence
 
-- UI settings in localStorage (debounced): tool and all brush/eraser/Blend settings and curves, fill settings, Bridge, Sharp layers, keep proportions, panel width, Spine tools. Full list in `docs/NOTES.md`
+- UI settings in localStorage (debounced): tool and all brush/eraser/Blend settings and curves, fill settings, Bridge, Sharp layers, Hold for a straight line, keep proportions, panel width, Spine tools. Full list in `docs/NOTES.md`
