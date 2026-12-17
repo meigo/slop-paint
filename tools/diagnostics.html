@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Slop Paint diagnostics</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        font: 15px/1.5 system-ui;
+        background: #14202b;
+        color: #eff6ff;
+        margin: 5vw auto;
+        max-width: 980px;
+        padding: 0 20px;
+      }
+      header,
+      nav {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      h1 {
+        font-size: clamp(22px, 4vw, 30px);
+        margin: 0 auto 0 0;
+      }
+      article {
+        background: #20303f;
+        padding: 18px;
+        border-radius: 12px;
+        margin: 12px 0;
+      }
+      small,
+      p {
+        color: #c3d3de;
+      }
+      b {
+        color: #6be0c3;
+      }
+      input,
+      select,
+      button {
+        padding: 10px 14px;
+        border-radius: 7px;
+        border: 0;
+        font: inherit;
+      }
+      input {
+        flex: 1;
+        min-width: 140px;
+      }
+      button {
+        color: #14202b;
+        background: #6be0c3;
+        cursor: pointer;
+        font-weight: 650;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      code {
+        overflow-wrap: anywhere;
+      }
+      #failure {
+        color: #ffbc9b;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Slop Paint · Diagnostics</h1>
+      <button id="refresh" {{mode}}>Refresh</button>
+    </header>
+    <p>{{environment}} · Updated <time>{{time}}</time></p>
+    <nav>
+      <input
+        type="search"
+        aria-label="Filter reports"
+        placeholder="Build, tool, error…"
+        id="filter"
+      /><select aria-label="Status" id="status">
+        <option value="">All statuses</option>
+        <option>Open</option>
+        <option>Resolved</option>
+      </select>
+    </nav>
+    <p id="failure" role="alert"></p>
+    <p id="count" aria-live="polite"></p>
+    <main>{{reports}}</main>
+    <script>
+      const refresh = document.querySelector("#refresh");
+      const search = document.querySelector("#filter");
+      const state = document.querySelector("#status");
+      const main = document.querySelector("main");
+      const failure = document.querySelector("#failure");
+      function filter() {
+        const cards = main.querySelectorAll("article");
+        let visible = 0;
+        for (const a of cards) {
+          a.hidden =
+            (state.value && a.dataset.state !== state.value) ||
+            !a.textContent.toLowerCase().includes(search.value.trim().toLowerCase());
+          if (!a.hidden) visible++;
+        }
+        document.querySelector("#count").textContent =
+          visible + " of " + cards.length + " groups · Latest sample per group · Up to 500 groups";
+      }
+      search.oninput = state.onchange = filter;
+      filter();
+      refresh.onclick = async () => {
+        refresh.disabled = true;
+        refresh.textContent = "Refreshing…";
+        failure.textContent = "";
+        try {
+          const response = await fetch(location.pathname, { cache: "no-store" });
+          if (!response.ok) throw Error();
+          const next = new DOMParser().parseFromString(await response.text(), "text/html");
+          const time = next.querySelector("time").textContent;
+          main.replaceChildren(...next.querySelector("main").childNodes);
+          document.querySelector("time").textContent = time;
+          filter();
+        } catch {
+          failure.textContent =
+            "Refresh failed. Previous reports are still shown. Check the dashboard server and Wrangler login in Terminal.";
+        } finally {
+          refresh.disabled = false;
+          refresh.textContent = "Refresh";
+        }
+      };
+    </script>
+  </body>
+</html>

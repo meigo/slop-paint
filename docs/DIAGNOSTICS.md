@@ -43,10 +43,15 @@ endpoint is public, so treat counts as signals that may include fabricated submi
 
 ## Private dashboard
 
-Run `npm run diagnostics` with Wrangler access to your database. Open the generated
-`test-results/diagnostics.html` locally. Filter by status, tool, location, build or error type.
-Rerun the command to refresh. The snapshot contains diagnostic data. Keep it private and delete
-it when finished. Local copies are outside the server cleanup process.
+Run `npm run diagnostics` from the project directory with Wrangler access to your database.
+The dashboard opens in your browser. Leave Terminal running and click **Refresh** to fetch
+current reports without losing your search or status filter. Press **Ctrl+C** to stop the server.
+It listens only on 127.0.0.1. Keep the temporary link private.
+
+Use `npm run diagnostics -- --no-open` to print the link without opening a browser, or
+`npm run diagnostics -- --snapshot` to save a standalone copy to `test-results/diagnostics.html`
+and exit. Local snapshots are outside the server cleanup process. Keep them private and delete
+them when finished.
 
 The latest 500 groups prioritize open issues. Counts reflect reports received, not unique artists.
 The dashboard shows the latest example per group. Use `npm run diagnostics -- resolve 12` or
