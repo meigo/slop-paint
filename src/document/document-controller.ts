@@ -16,6 +16,7 @@ interface DocumentUI {
   closeResize(): void;
   closePreviews(): void;
   clearOutline(): void;
+  resetSelection(): void;
   applyFloat(): void;
   endGesture(): void;
   wantedDpr(): number;
@@ -52,6 +53,7 @@ export function createDocumentController(
     protect = false,
   ) {
     session.replace(handle, protect);
+    ui.resetSelection();
     layers.docWidth = width;
     layers.docHeight = height;
     return refreshDocument(layers);

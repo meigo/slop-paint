@@ -193,6 +193,7 @@ export function createAutosaveController(session: DocumentSession, ui: AutosaveU
         buffer &&
         (session.replacing ||
           ui.gestureActive() ||
+          ui.floatingId() !== null ||
           history.canUndo ||
           history.canRedo ||
           !sameDocument())
@@ -401,7 +402,8 @@ export function createAutosaveController(session: DocumentSession, ui: AutosaveU
     startupDone = restoreAutosave().then((ok) => {
       autosaveReady = ok;
       startupFailed = !ok;
-      if (ok && (history.canUndo || history.canRedo)) scheduleAutosave();
+      if (ok && (history.canUndo || history.canRedo || ui.floatingId() !== null))
+        scheduleAutosave();
     });
   }
   function watch() {

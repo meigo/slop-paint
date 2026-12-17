@@ -9,6 +9,7 @@
  * Transform is a 6-parameter affine matrix applied around the rect's local coordinates.
  * Press Enter to commit, Escape to cancel.
  */
+import { canvasBacked } from "./canvas-backed";
 import { dragBox, ellipsePoints } from "./ellipse-marquee";
 import { gridUntouched } from "./mesh-size";
 
@@ -380,15 +381,21 @@ export class Selection {
     const pw = lasso ? Math.ceil((r.x + r.w) * dpr) - px : Math.round(r.w * dpr);
     const ph = lasso ? Math.ceil((r.y + r.h) * dpr) - py : Math.round(r.h * dpr);
     if (pw <= 0 || ph <= 0) return null;
+    // A refused canvas can look valid but contain no pixels. Never clear the source
+    // or change the marquee until we know the destination has storage.
+    const cvs = document.createElement("canvas");
+    cvs.width = pw;
+    cvs.height = ph;
+    if (!canvasBacked(cvs)) {
+      cvs.width = 0;
+      return null;
+    }
     // The selection takes the whole layer pixels it copied: a marquee dragged at zoom or with the
     // Pencil has fractional edges, and clearing / redrawing at those while copying whole pixels
     // blurred the art on an untouched lift + Apply (and left a faint line at the edge). A lasso's
     // bounds snap; its outline stays as drawn.
     this.rect = { x: px / dpr, y: py / dpr, w: pw / dpr, h: ph / dpr };
 
-    const cvs = document.createElement("canvas");
-    cvs.width = pw;
-    cvs.height = ph;
     const ctx = cvs.getContext("2d")!;
 
     if (lasso) {
@@ -848,9 +855,12 @@ export class Selection {
     if (this.state === "transforming") {
       const m = this.matrix;
       ctx.save();
-      ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
-      ctx.drawImage(this.floatingPixels, this.rect.x, this.rect.y, this.rect.w, this.rect.h);
-      ctx.restore();
+      try {
+        ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+        ctx.drawImage(this.floatingPixels, this.rect.x, this.rect.y, this.rect.w, this.rect.h);
+      } finally {
+        ctx.restore();
+      }
     } else if (this.state === "warping") {
       drawWarpedMesh(
         ctx,
@@ -1201,9 +1211,15 @@ function drawWarpedMesh(
   const bh = Math.min(h, Math.ceil(y1) + 2) - by;
   if (!(bw > 0 && bh > 0)) return;
   if (!meshScratch || meshScratch.width !== w || meshScratch.height !== h) {
+    if (meshScratch) meshScratch.width = 0;
     meshScratch = document.createElement("canvas");
     meshScratch.width = w;
     meshScratch.height = h;
+    if (!canvasBacked(meshScratch)) {
+      meshScratch.width = 0;
+      meshScratch = null;
+      throw new Error("Not enough memory to draw the warp — cancel the transform or retry");
+    }
   }
   const s = meshScratch.getContext("2d")!;
   s.setTransform(1, 0, 0, 1, 0, 0);
@@ -1233,9 +1249,12 @@ function drawWarpedMesh(
   }
   s.globalCompositeOperation = "source-over";
   ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.drawImage(meshScratch, bx, by, bw, bh, bx, by, bw, bh);
-  ctx.restore();
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(meshScratch, bx, by, bw, bh, bx, by, bw, bh);
+  } finally {
+    ctx.restore();
+  }
 }
 
 /** Build a fresh rows×cols grid by uniformly sampling the matrix-transformed rect. */

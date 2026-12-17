@@ -52,6 +52,7 @@ function fakeCanvas(w = 400, h = 300) {
   const canvas: Record<string, unknown> = { width: w, height: h };
   const t: Record<string, unknown> = {
     canvas,
+    getImageData: () => ({ data: [1, 2, 3, 255] }),
     save: () => stack.push({ ...ctm }),
     restore: () => {
       ctm = stack.pop() ?? { ...I };

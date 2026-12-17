@@ -44,7 +44,7 @@ export function createSelectionController(ui: SelectionUI) {
     if (why) return (flashStatus(why), false);
     const before = layers.getSnapshot();
     const lifted = selection.liftPixels(layer.ctx, layers.pixelRatio);
-    if (!lifted) return false;
+    if (!lifted) return (flashStatus("Couldn’t lift the selection — try a smaller area"), false);
     pending = { layer, before };
     selection.beginTransform(lifted);
     layers.composite();
@@ -312,13 +312,19 @@ export function createSelectionController(ui: SelectionUI) {
     else selection.cancel();
   }
 
+  function drawApplied(layer: Layer, before: ImageData) {
+    // Compositing a lasso over its own hole would fade the antialiased edge.
+    if (ui.selection.liftUntouched) ui.layers.restoreTo(layer, before);
+    else ui.selection.renderFloatingTo(layer.ctx);
+  }
+
   function withFloatApplied<T>(fn: () => T): T {
     const { selection, layers } = ui;
     if (!pending || !selection.hasFloating) return fn();
     const { layer } = pending;
     const snap = layers.snapshotOf(layer);
     try {
-      selection.renderFloatingTo(layer.ctx);
+      drawApplied(layer, pending.before);
       return fn();
     } finally {
       layers.restoreTo(layer, snap);
@@ -333,14 +339,16 @@ export function createSelectionController(ui: SelectionUI) {
     selection.onCommit = () => {
       if (!pending) return;
       const { layer, before } = pending;
+      // Keep Cancel available if rendering fails. A failed undo snapshot after drawing
+      // needs a full rollback, otherwise a retry would draw the pixels twice.
+      drawApplied(layer, before);
+      try {
+        if (!selection.liftUntouched) pushPixelEdit(layers, layer, before);
+      } catch (error) {
+        selection.cancel();
+        throw error;
+      }
       pending = null;
-      // A lift lying where it was lifted goes back exactly as it was: drawn back, a lasso's copy
-      // faded the art along its outline (`liftUntouched`).
-      if (selection.liftUntouched) layers.restoreTo(layer, before);
-      else selection.renderFloatingTo(layer.ctx);
-      // Applying an untouched lift changes nothing: no empty undo step (an import applied as it
-      // landed made the next undo appear to do nothing).
-      pushPixelEdit(layers, layer, before);
       layers.composite();
       bumpLayerVersion();
     };
@@ -348,8 +356,8 @@ export function createSelectionController(ui: SelectionUI) {
     selection.onCancel = () => {
       if (!pending) return;
       const { layer, before } = pending;
-      pending = null;
       layers.restoreTo(layer, before);
+      pending = null;
       layers.composite();
       bumpLayerVersion();
     };
@@ -364,6 +372,12 @@ export function createSelectionController(ui: SelectionUI) {
     onLayerChange,
     beforeShut,
     withFloatApplied,
+    resetForDocument() {
+      // The old tree has already been replaced. Drop its snapshot without writing it back.
+      pending = null;
+      selectionMode = null;
+      if (ui.selection.active) ui.selection.cancel();
+    },
     floatingId: () => pending?.layer.id ?? null,
     selectAll,
     deselect,

@@ -1,5 +1,5 @@
 // node tools/document-smoke.mjs — isolated WebKit profile, disposable IndexedDB.
-/* global File, FileReader, IDBObjectStore, createImageBitmap, document, indexedDB, navigator, window -- inside Playwright page callbacks */
+/* global Event, KeyboardEvent, File, FileReader, IDBObjectStore, createImageBitmap, document, indexedDB, navigator, window -- inside Playwright page callbacks */
 import assert from "node:assert/strict";
 import { webkit } from "playwright";
 import { createServer } from "vite";
@@ -72,9 +72,46 @@ try {
   console.log("ok   failed startup preserved and autosave resumed");
 
   await create("Outgoing");
+  await page.locator('button[title^="Select (S)"]').first().click();
+  await page.locator('button[title="Select all"]').click();
+  const marquee = page.locator('button[title="Deselect (Esc)"]');
+  await marquee.waitFor();
+  // Simulate WebKit silently refusing a copy canvas, then retry with a working canvas.
+  await page.evaluate(() => {
+    const create = document.createElement.bind(document);
+    document.createElement = (...args) => {
+      const c = create(...args);
+      if (args[0] === "canvas") c.getContext = () => null;
+      return c;
+    };
+    try {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "x", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    } finally {
+      document.createElement = create;
+    }
+  });
+  await page.getByText(/Couldn’t copy the selection/).waitFor();
+  assert.equal(await marquee.count(), 1);
+  await page.locator('button[title="Copy (Ctrl+C)"]').click();
   await create("Next");
+  assert.equal(await marquee.count(), 0);
+  console.log("ok   failed Cut leaves the selection intact and New clears it");
   await waitForCopy("autosave-checkpoints", "Outgoing");
   console.log("ok   New checkpoints the outgoing drawing under its original name");
+
+  const clean = await waitForCopy("autosave-meta", "Next");
+  await page.evaluate(() =>
+    document.body.dispatchEvent(new Event("paste", { bubbles: true, cancelable: true })),
+  );
+  await page.locator('button[title="Apply (Enter)"]').waitFor();
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  for (let n = 0; n < 50 && (await stored("autosave-meta")).savedAt === clean.savedAt; n++)
+    await page.waitForTimeout(100);
+  assert.ok((await stored("autosave-meta")).savedAt > clean.savedAt);
+  await page.keyboard.press("Escape");
+  console.log("ok   an unapplied paste triggers autosave on a previously clean drawing");
 
   await page.evaluate(() => {
     const read = FileReader.prototype.readAsArrayBuffer;

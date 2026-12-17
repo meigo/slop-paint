@@ -1,4 +1,5 @@
 import { app, flashStatus } from "../appState.svelte.js";
+import { canvasBacked } from "../canvas-backed";
 import type { DocumentSession } from "../document/document-session";
 import type { Layer, LayerManager, RefSource } from "../layers";
 import { isTextEntry } from "../lib/text-entry";
@@ -62,8 +63,9 @@ export function createClipboardController(session: DocumentSession, ui: Clipboar
     if (layers.activeIsGroup) return flashStatus(ui.groupSelected);
     ui.clearOutline(); // copy the art, not the preview
     const pixels = selection.copyPixels(layers.active.ctx, layers.pixelRatio);
-    if (!pixels) return;
+    if (!pixels) return flashStatus("Couldn’t copy the selection — try a smaller area");
     remember(pixels, selection.rect);
+    return true;
   }
 
   /** Copy the float as it is shown — scaled, rotated or warped — cropped to its bounds. Pasting it
@@ -82,6 +84,10 @@ export function createClipboardController(session: DocumentSession, ui: Clipboar
     const pixels = document.createElement("canvas");
     pixels.width = Math.round(rect.w * dpr);
     pixels.height = Math.round(rect.h * dpr);
+    if (!canvasBacked(pixels)) {
+      pixels.width = 0;
+      return flashStatus("Couldn’t copy the transform — try a smaller area");
+    }
     const ctx = pixels.getContext("2d")!;
     // Layer resolution, like a marquee copy: doc units × dpr, shifted to the crop's corner.
     ctx.setTransform(dpr, 0, 0, dpr, -rect.x * dpr, -rect.y * dpr);
@@ -98,8 +104,7 @@ export function createClipboardController(session: DocumentSession, ui: Clipboar
       const why = ui.deleteBlock(layers.active);
       if (why) return flashStatus(why);
     }
-    copySelection();
-    ui.deleteSelection();
+    if (copySelection()) ui.deleteSelection();
   }
 
   function pasteInternal(): boolean {
@@ -107,6 +112,11 @@ export function createClipboardController(session: DocumentSession, ui: Clipboar
     const copy = document.createElement("canvas");
     copy.width = pixelClipboard.canvas.width;
     copy.height = pixelClipboard.canvas.height;
+    if (!canvasBacked(copy)) {
+      copy.width = 0;
+      flashStatus("Not enough memory to paste the selection");
+      return false;
+    }
     copy.getContext("2d")!.drawImage(pixelClipboard.canvas, 0, 0);
     return ui.startPasteFloat(
       copy,

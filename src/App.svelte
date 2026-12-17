@@ -751,6 +751,7 @@
     clearOutline() {
       if (outlineActive()) cancelOutline();
     },
+    resetSelection: transforms.resetForDocument,
     applyFloat() {
       if (selection?.hasFloating) resolveFloat(true);
     },
@@ -2750,11 +2751,13 @@
 
     transforms.bind();
     selection.onChange = () => {
+      if (selection.hasFloating) autosave.schedule();
       if (refTransform) scheduleRefRender();
       else scheduleComposite(null, true);
     };
 
     selection.onStateChange = () => {
+      if (selection.hasFloating) autosave.schedule();
       bumpSelectionVersion();
       // Starting a transform or paste changes what the compositor draws (the float is part of it).
       scheduleComposite();
