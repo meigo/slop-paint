@@ -109,7 +109,7 @@
   } from "./outline";
   import { clampPanelWidth, panelBesideToolOptions } from "./panel-layout";
   import { isTextEntry } from "./lib/text-entry";
-  import { nameFromFile } from "./filename";
+  import { createDocumentController } from "./document/document-controller";
   import { Selection, type SelectionRect } from "./selection";
   import { MESH_MIN, meshStepBlock } from "./mesh-size";
   import {
@@ -124,10 +124,9 @@
   import { DocumentSession } from "./document/document-session";
   import { Viewport, rotationDegrees, wheelPx, wheelZoomFactor } from "./viewport";
   import { setupTouchGestures } from "./touch-gestures";
-  import { loadPsd, preparePsd, prepareImageDocument, isPsdBuffer } from "./export-psd";
   import { createAutosaveController, type RecoveryDialog } from "./document/autosave-controller";
   import { formatBytes, IPAD_MEMORY_WARN_BYTES, layerMemoryBytes } from "./persist/autosave-plan";
-  import { layerPixelRatio, MAX_DOC_PX } from "./resize";
+  import { layerPixelRatio } from "./resize";
   import {
     history,
     pushLayersEdit,
@@ -142,7 +141,7 @@
   } from "./undo";
   import { touchAllThumbs } from "./lib/thumb-stamp";
   import { isAppleTouch, saveToFilesAvailable } from "./share";
-  import { fileAccessAvailable, pickOpenFile } from "./file-access";
+  import { fileAccessAvailable } from "./file-access";
   import ShareReadyDialog from "./lib/ShareReadyDialog.svelte";
   import RestoreDialog from "./lib/RestoreDialog.svelte";
   import { untrack } from "svelte";
@@ -494,43 +493,6 @@
   /** The ratio Sharp layers asks for on this screen: a whole one (`layerPixelRatio`). */
   function wantedDpr(): number {
     return app.hiResLayers ? layerPixelRatio(window.devicePixelRatio || 1) : 1;
-  }
-
-  /** Edit ▸ Settings ▸ Sharp layers: resample the open document to the new resolution. */
-  function setLayerResolution(hi: boolean) {
-    if (!layers || hi === app.hiResLayers) return;
-    app.hiResLayers = hi;
-    // A 1× screen: same resolution, keep undo — the setting is still saved (it wasn't: the toggle
-    // came back as it was after a reload).
-    if (wantedDpr() === layers.pixelRatio) return debouncedSave();
-    if (!confirmResize(app.docWidth, app.docHeight, wantedDpr())) {
-      app.hiResLayers = !hi;
-      return;
-    }
-    endGesture(); // a press still down finishes at the old resolution (see newDocument)
-    if (selection?.hasFloating) resolveFloat(true); // a float is at the old resolution
-    if (outlineActive()) cancelOutline();
-    try {
-      layers.setPixelRatio(wantedDpr());
-    } catch {
-      app.hiResLayers = !hi;
-      return flashStatus(
-        "Couldn’t change resolution — the original layers are intact. Try a smaller document.",
-        10000,
-      );
-    }
-    history.clear(); // snapshots are the old resolution
-    resizeCanvas();
-    layers.composite();
-    bumpLayerVersion();
-    markResampled(); // resampling can drop a faint layer's last pixels: a new baseline
-    debouncedSave();
-    flashStatus(
-      hi
-        ? "Layers are at screen resolution now — undo history cleared"
-        : "Layers are at document pixels now — undo history cleared",
-      6000,
-    );
   }
 
   // --- Eyedropper ---
@@ -1053,10 +1015,41 @@
     previewOpen: () => !!(textDialog || filterDialog),
     floatingId: () => (selection?.hasFloating && layers ? (floatLayer ?? layers.active).id : null),
     withPendingResolved,
-    load: loadAutosaveBuffer,
+    load: (buffer): boolean => documents.loadAutosaveBuffer(buffer),
     dialog: (value) => (restoreDialog = value),
   });
-  const { markResampled, keepOutgoing, restoreAutosaveEntry, keepBlankLayers } = autosave;
+  const { restoreAutosaveEntry, keepBlankLayers } = autosave;
+  const onAppleTouch = isAppleTouch(
+    navigator.userAgent,
+    navigator.platform,
+    navigator.maxTouchPoints,
+  );
+
+  const documents = createDocumentController(session, autosave, {
+    layers: () => layers,
+    fileInput: () => fileInputEl,
+    closeNew: () => (showNewDocDialog = false),
+    closeResize: () => (showResizeDialog = false),
+    closePreviews() {
+      if (filterDialog) cancelFilter();
+      if (textDialog) cancelText();
+    },
+    clearOutline() {
+      if (outlineActive()) cancelOutline();
+    },
+    applyFloat() {
+      if (selection?.hasFloating) resolveFloat(true);
+    },
+    endGesture,
+    wantedDpr,
+    bumpLayerVersion,
+    resizeCanvas,
+    fitDocumentInView,
+    debouncedSave,
+    onAppleTouch,
+  });
+  const { newDocument, resizeDocument, setLayerResolution, doOpenPsd, handleFileLoad } = documents;
+
   let shareFileReady = $state<File | null>(null);
   const { saveImage, doExportPsd, doSavePsd, doSaveAs, doSaveToFiles } = createFileController(
     session,
@@ -1064,227 +1057,6 @@
     withPendingResolved,
     (file) => (shareFileReady = file),
   );
-
-  async function newDocument(width: number, height: number, name: string) {
-    if (!layers || session.replacing) return;
-    const current = session.beginOpen();
-    let bg: Layer, top: Layer;
-    try {
-      bg = layers.createLayer("Background", width, height);
-      top = layers.createLayer("Layer 1", width, height);
-      for (const l of [bg, top]) {
-        l.ctx.resetTransform();
-        if (!canvasBacked(l.canvas)) throw new Error();
-        l.ctx.scale(docDpr(), docDpr());
-      }
-      bg.ctx.fillStyle = "#ffffff";
-      bg.ctx.fillRect(0, 0, width, height);
-    } catch {
-      return flashStatus("Not enough memory to create this document. Try a smaller size.", 10000);
-    }
-    try {
-      await keepOutgoing(true);
-    } catch (e) {
-      bg.canvas.width = top.canvas.width = 0;
-      showNewDocDialog = false;
-      return replacementFailed(e);
-    }
-    if (!current()) return;
-    if (outlineActive()) cancelOutline();
-    app.projectName = name.trim() || "untitled";
-    session.replace();
-    app.docWidth = width;
-    app.docHeight = height;
-    layers.tree = [bg, top];
-    layers.activeId = top.id;
-    layers.docWidth = width;
-    layers.docHeight = height;
-    resizeCanvas();
-    history.clear(); // a new document starts with nothing to undo
-    layers.composite();
-    bumpLayerVersion();
-    markResampled();
-    fitDocumentInView();
-    showNewDocDialog = false;
-  }
-
-  function confirmResize(w: number, h: number, dpr: number) {
-    const count = layers.flatLayers().length;
-    const bytes =
-      layerMemoryBytes(count, w, h, dpr) +
-      layerMemoryBytes(count, app.docWidth, app.docHeight, docDpr());
-    return (
-      bytes <= (onAppleTouch ? IPAD_MEMORY_WARN_BYTES : 2 * 1024 ** 3) ||
-      window.confirm(
-        `Resizing keeps the original layers until the new ones are ready. This may need ${formatBytes(bytes)} or more. Continue?`,
-      )
-    );
-  }
-
-  function resizeDocument(
-    width: number,
-    height: number,
-    anchorX: number,
-    anchorY: number,
-    mode: "canvas" | "scale" = "canvas",
-  ) {
-    if (!layers) return;
-    // The same size changes nothing in either mode: keep the undo history it would clear.
-    if (width === app.docWidth && height === app.docHeight) {
-      showResizeDialog = false;
-      return flashStatus("Same size — nothing changed");
-    }
-    if (!confirmResize(width, height, docDpr())) return;
-    endGesture(); // a press still down finishes at the old size (see newDocument)
-    if (outlineActive()) cancelOutline();
-    // A float and its Cancel snapshot are in the old canvas's coordinates: Apply landed off by the
-    // anchor shift, Cancel wrote the old snapshot back at 0,0. Apply it first, as Sharp layers does.
-    if (selection?.hasFloating) resolveFloat(true);
-    try {
-      if (mode === "scale") layers.scaleDocument(width, height);
-      else layers.setDocumentSize(width, height, anchorX, anchorY);
-    } catch {
-      return flashStatus(
-        "Resize failed — the original layers are intact. Try a smaller size or turn off Sharp layers.",
-        10000,
-      );
-    }
-    app.docWidth = width;
-    app.docHeight = height;
-    history.clear(); // snapshots are the old canvas size
-    resizeCanvas();
-    layers.composite();
-    bumpLayerVersion();
-    markResampled(); // a crop that empties layers is deliberate, not a blanking
-    fitDocumentInView();
-    showResizeDialog = false;
-  }
-
-  /** Open a project: through the file dialog where the page can keep the file (then Save writes
-   *  back to it), else the plain file input. */
-  async function doOpenPsd() {
-    if (session.replacing) return;
-    if (!fileAccessAvailable()) {
-      fileInputEl?.click();
-      return;
-    }
-    const current = session.beginOpen();
-    try {
-      const handle = await pickOpenFile();
-      if (handle && current()) openProjectFile(await handle.getFile(), handle, current);
-    } catch (e) {
-      if (!current()) return;
-      flashStatus(`Couldn't open — ${e instanceof Error ? e.message : String(e)}`, 10000);
-    }
-  }
-
-  function handleFileLoad() {
-    const file = fileInputEl?.files?.[0];
-    fileInputEl.value = "";
-    if (file && !session.replacing) openProjectFile(file, null);
-  }
-
-  /** Load a PSD as the document, or an image as a new document at its size. `handle` is the file it
-   *  came from (Chrome/Edge), which Save then writes back to — a PSD's only: Save would write a PSD
-   *  over the image; null for the file input, whose files can't be written. */
-  function openProjectFile(
-    file: File,
-    handle: FileSystemFileHandle | null,
-    current = session.beginOpen(),
-  ) {
-    if (!layers || session.replacing || !current()) return;
-    const reader = new FileReader();
-    // A file that can't be read or parsed said nothing at all before: say what went wrong.
-    const failed = (e: unknown) => {
-      if (!current()) return;
-      console.error(`opening "${file.name}" failed`, e);
-      flashStatus(
-        `Couldn't open ${file.name}${e instanceof Error && e.message ? ` — ${e.message}` : ""}`,
-        10000,
-      );
-    };
-    reader.onerror = () => failed(reader.error);
-    reader.onload = async () => {
-      if (!current()) return;
-      const buffer = reader.result as ArrayBuffer;
-      const psd = isPsdBuffer(buffer);
-      // An image is decoded before anything changes, so one the browser can't read (or too big
-      // for a document) leaves the open document as it was.
-      let image: ImageBitmap | null = null;
-      if (!psd) {
-        try {
-          image = await createImageBitmap(new Blob([buffer]));
-        } catch {
-          return failed(new Error("not a PSD or an image this browser can open"));
-        }
-        if (image.width > MAX_DOC_PX || image.height > MAX_DOC_PX) {
-          const [w, h] = [image.width, image.height];
-          image.close();
-          return failed(new Error(`${w}×${h} px — a document is at most ${MAX_DOC_PX} a side`));
-        }
-      }
-      if (!layers || session.replacing || !current()) return image?.close();
-      let copy = false;
-      let size: { width: number; height: number };
-      // `readPsd` parses the whole file before `loadPsd` touches the layers, so a damaged file
-      // fails here with the open document unchanged.
-      endGesture(); // a press still down finishes on the old document, not the new one
-      // A dialog opened while the file was read or decoded works on the layers this replaces: it
-      // is cancelled once the file has loaded, just before the swap — a file that fails to load
-      // leaves the dialog and its work alone. Then the outgoing document's unsaved edits are
-      // autosaved and that copy set aside, while its layers are still there.
-      try {
-        const commit = image
-          ? prepareImageDocument(image, layers)
-          : preparePsd(buffer, layers, docDpr(), bumpLayerVersion, refDecodeFailed, {
-              checkMemory(bytes) {
-                const limit = onAppleTouch ? IPAD_MEMORY_WARN_BYTES : 2 * 1024 ** 3;
-                if (
-                  bytes > limit &&
-                  !window.confirm(
-                    `Opening this PSD may use ${formatBytes(bytes)} or more and could close this tab. Open anyway?`,
-                  )
-                )
-                  throw new Error("cancelled before decoding layers");
-              },
-              requireCopy() {
-                copy = true;
-              },
-            });
-        if (filterDialog) cancelFilter();
-        if (textDialog) cancelText();
-        await keepOutgoing();
-        if (!current()) return;
-        size = commit();
-      } catch (e) {
-        failed(e);
-        return;
-      } finally {
-        image?.close();
-      }
-      if (outlineActive()) cancelOutline();
-      app.projectName = nameFromFile(file.name);
-      session.replace(psd ? handle : null, copy);
-      if (copy)
-        flashStatus(
-          "Some PSD features cannot be preserved. Save a copy to keep the original intact.",
-          12000,
-        );
-      const { width, height } = size;
-      history.clear(); // the stack's commands point at the layers this just replaced
-      // Update document size from PSD dimensions
-      app.docWidth = width;
-      app.docHeight = height;
-      layers.docWidth = width;
-      layers.docHeight = height;
-      resizeCanvas();
-      layers.composite();
-      bumpLayerVersion();
-      markResampled();
-      fitDocumentInView();
-    };
-    reader.readAsArrayBuffer(file);
-  }
 
   function resetView() {
     if (!viewport) return;
@@ -2820,27 +2592,6 @@
     if (selection) selection.keepProportions = app.keepProportions;
   });
 
-  /** Make an autosaved PSD the document (startup, or File ▸ Restore autosave…). False when the
-   *  device refused some layers' memory: autosave is paused then (see `markResampled`). */
-  function loadAutosaveBuffer(buffer: ArrayBuffer): boolean {
-    if (!layers) return false;
-    const dpr = docDpr();
-    endGesture(); // a press still down finishes on the old document, not the new one
-    const { width, height } = loadPsd(buffer, layers, dpr, bumpLayerVersion, refDecodeFailed);
-    if (outlineActive()) cancelOutline();
-    session.replace();
-    history.clear(); // restored document: nothing from this session to undo
-    app.docWidth = width;
-    app.docHeight = height;
-    layers.docWidth = width;
-    layers.docHeight = height;
-    resizeCanvas();
-    layers.composite();
-    bumpLayerVersion();
-    fitDocumentInView();
-    return markResampled();
-  }
-
   // Dev builds only: blank every layer's pixels, as the iPad does, to try the guard on a desktop.
   if (import.meta.env.DEV) {
     (window as unknown as { slopBlankLayers: () => void }).slopBlankLayers = () => {
@@ -2854,20 +2605,8 @@
     };
   }
 
-  function replacementFailed(e: unknown) {
-    flashStatus(
-      `Kept the current drawing — ${e instanceof Error ? e.message : String(e)}. Save it manually and retry.`,
-      10000,
-    );
-  }
-
   // Image memory the layers take, shown in the Document menu. On iPad a document over the limit
   // gets a warning: it's what a backgrounded app loses first (see the blank layers guard).
-  const onAppleTouch = isAppleTouch(
-    navigator.userAgent,
-    navigator.platform,
-    navigator.maxTouchPoints,
-  );
   const memoryUse = $derived.by(() => {
     void app.layerVersion;
     const count = layersReady && layers ? layers.flatLayers().length : 0;
@@ -3777,12 +3516,6 @@
    *  (`renderRef` won't re-draw it) and only Bake or a whole-layer Move apply, as an undecodable one. */
   const REF_DISTORTED =
     "This reference is distorted (from Photoshop) — it shows its saved pixels; Bake it to edit it";
-
-  /** An opened reference whose original can't be decoded: said once, as its handles never come. */
-  function refDecodeFailed(name: string) {
-    flashStatus(`Couldn't read the original of "${name}" — it keeps its saved pixels`, 6000);
-    bumpLayerVersion();
-  }
 
   /** Why the active reference shows no handles, or "" — also the reason a drag on it does nothing. */
   function refHandlesBlock(layer: Layer): string {

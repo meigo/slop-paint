@@ -50,6 +50,8 @@ user says so. Keep README.md current with every user-visible change.
 
 ### Svelte UI Layer
 
+- `src/document/` owns document identity and file handles, saving and sharing, autosave recovery, New, Open and Resize. See the document lifecycle section in `docs/NOTES.md`.
+
 - `main.ts` mounts `App.svelte` — canvas setup, input/gesture wiring, shortcuts, settings persistence
 - `appState.svelte.ts` — shared `$state`: tool, brush/fill settings, layer version counter. `statusHint` = the `title` under the pointer. `flashStatus(msg, ms)` — use it whenever an action does nothing, so a no-op isn't silent; `ms = 0` is sticky (amber, until `clearSticky`)
 - `lib/Toolbar.svelte` — two rows. Row 1 (48px): tools, undo/redo, zoom readout, File / Edit / Document / Filter / View menus (File, Edit, Document, View match slop-animator's order and naming; Filter is slop-paint's own). Short verbs, "…" when a dialog follows, shortcuts as key chips. Row 1 must not get `overflow` (it clips the menus); below 960px its paddings tighten so it fits 834px portrait. Row 2 (min 40px, wraps): the active tool's options — what changes while drawing on the bar, set-once settings behind the gear popover, palette behind the colour swatch. Below 960px the brush row shows 5 size presets, 48px sliders and an icon-only Deselect chip so it stays one line at ~817px; `test:ipad` checks every row in portrait — re-measure when a row gains a control. Row 2 keeps its height across tools: controls ≤ 28px, bare buttons wrapped in a flex box
@@ -283,11 +285,11 @@ user says so. Keep README.md current with every user-visible change.
 ## Project Save/Load
 
 - PSD is the project format. Dropping a file on the window is refused (`refuseFileDrop`); no drop-to-import
-- Chrome/Edge desktop (`file-access.ts`, `fileAccessAvailable()`): the document keeps its file (`docFile`, session only); Save writes back, Save as moves it; Open uses the same picker. Permission asked BEFORE encoding. Nothing is written if another document replaced this one meanwhile (`docGeneration`). Elsewhere Save downloads
+- Chrome/Edge desktop (`file-access.ts`, `fileAccessAvailable()`): the document keeps its file (`session.file`, session only); Save writes back, Save as moves it; Open uses the same picker. Permission asked BEFORE encoding. Nothing is written if another document replaced this one meanwhile (`session.track()`). Elsewhere Save downloads
 - Project name `app.projectName` (`filename.ts`): `name.psd`, `name-export.psd`, `name.png`; the tab title shows it
 - iPad/iPhone: Save to Files… and both exports go through the share sheet (`sendToFiles`, `share.ts`, `lib/ShareReadyDialog.svelte`, retry on a fresh tap after `NotAllowedError`). In the Home Screen app (`isStandalone`) Save does too and "Download instead" hides (iOS can't download there). `download.ts` revokes the URL after 60 s
-- Open also takes an image (`isPsdBuffer` decides; `createImageBitmap` BEFORE the document changes; `loadImageDocument`; `docFile` stays null)
-- Open builds the new tree aside and swaps it in only when complete (`loadPsd`); open Filter/text dialogs are cancelled just before the swap (`beforeSwap`)
+- Open also takes an image (`isPsdBuffer` decides; `createImageBitmap` BEFORE the document changes; `prepareImageDocument`; `session.file` stays null)
+- Open builds the new tree aside and swaps it in only when complete (`preparePsd`); open Filter/text dialogs are cancelled just before the swap (`ui.closePreviews()`)
 - Round-trips tree, names, opacity, visibility, tints, groups, references. A flat PSD opens at its own size; one with no drawing layer gets an empty Layer 1
 
 ## Settings Persistence
