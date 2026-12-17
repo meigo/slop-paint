@@ -180,36 +180,8 @@
     bumpRows();
   }
 
-  // --- Batched composite: coalesce multiple composite calls per frame ---
-  let compositeScheduled = false;
-  /** What the next batched composite redraws: the union of the boxes asked for, or all of it once
-   *  any caller asked without one. */
-  let compositeBox: Box | null = null;
-  let compositeAll = false;
-  /** Every ask this frame came from a lifted selection's handles: only the float changed, so the
-   *  rest is drawn from a drag's copies (`compositeLive`). */
-  let compositeFloatOnly = true;
   function scheduleComposite(box?: Box | null, fromFloat = false) {
-    if (box) compositeBox = unionBox(compositeBox, box);
-    else compositeAll = true;
-    if (!fromFloat) compositeFloatOnly = false;
-    if (compositeScheduled) return;
-    compositeScheduled = true;
-    requestAnimationFrame(() => {
-      const part = compositeAll ? null : compositeBox;
-      const floatOnly = compositeFloatOnly;
-      compositeScheduled = false;
-      compositeAll = false;
-      compositeBox = null;
-      compositeFloatOnly = true;
-      if (!layers) return;
-      const float = floatOnly ? layers.floatPreview?.() : null;
-      if (float) {
-        const id = new Set([float.layerId]);
-        if (layers.compositeLive(id, id)) return; // its layer's pixels stay put under the float
-      }
-      layers.composite(part);
-    });
+    layers?.compositor.schedule(box, fromFloat);
   }
 
   const strokes = createStrokeController({
@@ -3007,6 +2979,9 @@
     return () => {
       cleanupInput();
       strokes.dispose();
+      cancelAnimationFrame(refRenderFrame);
+      refRenderFrame = 0;
+      layers.compositor.dispose();
       cleanupTouch();
       canvasClipEl.removeEventListener("pointerdown", blurTextEntry, true);
       canvasClipEl.removeEventListener("wheel", handleWheel);
