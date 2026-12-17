@@ -120,6 +120,7 @@
     referenceLayerName,
     REFERENCE_OPACITY,
   } from "./paste";
+  import { DocumentSession } from "./document/document-session";
   import { Viewport, rotationDegrees, wheelPx, wheelZoomFactor } from "./viewport";
   import { setupTouchGestures } from "./touch-gestures";
   import {
@@ -1126,22 +1127,10 @@
   // document keeps the file it was saved to or opened from: Save writes back to it, Save as picks
   // another. Elsewhere (Safari, iPad) Save downloads a copy, as it always did. The link is for the
   // session only — after a reload the first Save asks again.
-  let docFile: FileSystemFileHandle | null = null;
-  /** Counts the documents that took the place of another (New, Open, a restore). A save waits on a
-   *  file dialog or a permission prompt before it encodes: with another document there by then,
-   *  it wrote the new one over the old one's file, and Save as linked it to that file. */
-  let docGeneration = 0;
-  let replacing = $state(false);
+  let workspaceBusy = $state(false);
+  const session = new DocumentSession((busy) => (workspaceBusy = busy));
   let startupDone: Promise<void> = Promise.resolve();
   let pendingSave: Promise<boolean> = Promise.resolve(true);
-  let protectedSource: FileSystemFileHandle | null = null;
-  let openRequest = 0;
-
-  function beginOpen() {
-    const request = ++openRequest;
-    const doc = docGeneration;
-    return () => request === openRequest && doc === docGeneration;
-  }
 
   function doSavePsd() {
     if (!layers) return;
@@ -1151,7 +1140,7 @@
       withPendingResolved(() => savePsd(layers, `${sanitizeFilename(app.projectName)}.psd`));
       return;
     }
-    if (docFile) void writeDocTo(docFile);
+    if (session.file) void writeDocTo(session.file);
     else void doSaveAs();
   }
 
@@ -1160,13 +1149,17 @@
   async function doSaveAs() {
     if (!layers) return;
     if (!fileAccessAvailable()) return doSavePsd();
-    const doc = docGeneration;
+    const sameDocument = session.track();
     let handle: FileSystemFileHandle | null;
     try {
       handle = await pickSaveFile(
-        `${sanitizeFilename(app.projectName)}${protectedSource ? "-copy" : ""}.psd`,
+        `${sanitizeFilename(app.projectName)}${session.protectedSource ? "-copy" : ""}.psd`,
       );
-      if (handle && protectedSource && (await handle.isSameEntry(protectedSource))) {
+      if (
+        handle &&
+        session.protectedSource &&
+        (await handle.isSameEntry(session.protectedSource))
+      ) {
         flashStatus(
           "Choose another file to preserve the original PSD’s unsupported features.",
           10000,
@@ -1177,20 +1170,22 @@
       flashStatus(`Couldn't save — ${e instanceof Error ? e.message : String(e)}`, 10000);
       return;
     }
-    if (!handle || !(await writeDocTo(handle, doc))) return;
-    if (doc !== docGeneration) return; // replaced during the write: that file isn't this document's
-    protectedSource = null;
-    docFile = handle;
+    if (!handle || !(await writeDocTo(handle, sameDocument))) return;
+    if (!sameDocument()) return; // replaced during the write: that file isn't this document's
+    session.savedAs(handle);
     app.projectName = nameFromFile(handle.name);
   }
 
   /** Write the project over `handle`; whether it was written (a dismissed prompt says nothing).
    *  `doc` is the document the save was asked for: replaced meanwhile, nothing is written. */
-  async function writeDocTo(handle: FileSystemFileHandle, doc = docGeneration): Promise<boolean> {
+  async function writeDocTo(
+    handle: FileSystemFileHandle,
+    sameDocument = session.track(),
+  ): Promise<boolean> {
     if (!layers) return false;
     try {
       await writeFile(handle, () => {
-        if (doc !== docGeneration) throw new Error("another document was opened meanwhile");
+        if (!sameDocument()) throw new Error("another document was opened meanwhile");
         return withPendingResolved(() => psdBuffer(layers, false));
       });
       flashStatus(`Saved ${handle.name}`);
@@ -1245,8 +1240,8 @@
   }
 
   async function newDocument(width: number, height: number, name: string) {
-    if (!layers || replacing) return;
-    const current = beginOpen();
+    if (!layers || session.replacing) return;
+    const current = session.beginOpen();
     let bg: Layer, top: Layer;
     try {
       bg = layers.createLayer("Background", width, height);
@@ -1270,10 +1265,8 @@
     }
     if (!current()) return;
     if (outlineActive()) cancelOutline();
-    docFile = null;
     app.projectName = name.trim() || "untitled";
-    protectedSource = null;
-    docGeneration++;
+    session.replace();
     app.docWidth = width;
     app.docHeight = height;
     layers.tree = [bg, top];
@@ -1344,12 +1337,12 @@
   /** Open a project: through the file dialog where the page can keep the file (then Save writes
    *  back to it), else the plain file input. */
   async function doOpenPsd() {
-    if (replacing) return;
+    if (session.replacing) return;
     if (!fileAccessAvailable()) {
       fileInputEl?.click();
       return;
     }
-    const current = beginOpen();
+    const current = session.beginOpen();
     try {
       const handle = await pickOpenFile();
       if (handle && current()) openProjectFile(await handle.getFile(), handle, current);
@@ -1362,14 +1355,18 @@
   function handleFileLoad() {
     const file = fileInputEl?.files?.[0];
     fileInputEl.value = "";
-    if (file && !replacing) openProjectFile(file, null);
+    if (file && !session.replacing) openProjectFile(file, null);
   }
 
   /** Load a PSD as the document, or an image as a new document at its size. `handle` is the file it
    *  came from (Chrome/Edge), which Save then writes back to — a PSD's only: Save would write a PSD
    *  over the image; null for the file input, whose files can't be written. */
-  function openProjectFile(file: File, handle: FileSystemFileHandle | null, current = beginOpen()) {
-    if (!layers || replacing || !current()) return;
+  function openProjectFile(
+    file: File,
+    handle: FileSystemFileHandle | null,
+    current = session.beginOpen(),
+  ) {
+    if (!layers || session.replacing || !current()) return;
     const reader = new FileReader();
     // A file that can't be read or parsed said nothing at all before: say what went wrong.
     const failed = (e: unknown) => {
@@ -1400,7 +1397,7 @@
           return failed(new Error(`${w}×${h} px — a document is at most ${MAX_DOC_PX} a side`));
         }
       }
-      if (!layers || replacing || !current()) return image?.close();
+      if (!layers || session.replacing || !current()) return image?.close();
       let copy = false;
       let size: { width: number; height: number };
       // `readPsd` parses the whole file before `loadPsd` touches the layers, so a damaged file
@@ -1441,14 +1438,12 @@
       }
       if (outlineActive()) cancelOutline();
       app.projectName = nameFromFile(file.name);
-      protectedSource = copy ? handle : null;
-      docFile = psd && !copy ? handle : null;
+      session.replace(psd ? handle : null, copy);
       if (copy)
         flashStatus(
           "Some PSD features cannot be preserved. Save a copy to keep the original intact.",
           12000,
         );
-      docGeneration++;
       const { width, height } = size;
       history.clear(); // the stack's commands point at the layers this just replaced
       // Update document size from PSD dimensions
@@ -2330,7 +2325,7 @@
   /** A modal dialog is open: it owns the keyboard and the clipboard. */
   function dialogOpen(): boolean {
     return !!(
-      replacing ||
+      session.replacing ||
       showNewDocDialog ||
       showResizeDialog ||
       showSettingsDialog ||
@@ -3082,7 +3077,8 @@
   }
 
   function flushAutosave(outgoing = false): Promise<boolean> {
-    if (!autosaveReady || !autosaveDirty || !layers || (replacing && !outgoing)) return pendingSave;
+    if (!autosaveReady || !autosaveDirty || !layers || (session.replacing && !outgoing))
+      return pendingSave;
     // The text dialog previews into its layer with no undo step until OK, and an empty text
     // previews an empty layer: the guard took that for a blanking (its dialog opened under the
     // text one). Saved once it closes — the text dialog's OK and Cancel bump the layer version,
@@ -3147,14 +3143,14 @@
   /** Restore the autosaved project, if any. Returns false when the restore failed (autosave then
    *  stays off for the session rather than overwriting the stored copy with a blank document). */
   async function restoreAutosave(): Promise<boolean> {
-    const doc = docGeneration;
+    const sameDocument = session.track();
     try {
       const buffer = await loadAutosave();
       // The app takes input while the copy is read: work begun meanwhile (a stroke, New, Open)
       // isn't replaced by it. The stored copy becomes a checkpoint before autosave takes its slot.
       if (
         buffer &&
-        (replacing || gesture || history.canUndo || history.canRedo || doc !== docGeneration)
+        (session.replacing || gesture || history.canUndo || history.canRedo || !sameDocument())
       ) {
         await setLatestAside("checkpoint");
         flashStatus(
@@ -3183,9 +3179,7 @@
     endGesture(); // a press still down finishes on the old document, not the new one
     const { width, height } = loadPsd(buffer, layers, dpr, bumpLayerVersion, refDecodeFailed);
     if (outlineActive()) cancelOutline();
-    protectedSource = null;
-    docFile = null; // it may not match the file the document came from
-    docGeneration++;
+    session.replace();
     history.clear(); // restored document: nothing from this session to undo
     app.docWidth = width;
     app.docHeight = height;
@@ -3310,9 +3304,7 @@
   /** Do not swap or clear history until both the write and the checkpoint committed.
    * Keep the workspace inert across the asynchronous boundary so no edits slip in. */
   async function keepOutgoing(clear = false) {
-    if (replacing) throw new Error("another document change is in progress");
-    replacing = true;
-    try {
+    return session.preserveOutgoing(async () => {
       endGesture();
       await startupDone;
       if (startupFailed) {
@@ -3333,9 +3325,7 @@
         autosaveHalted = false;
         clearSticky(AUTOSAVE_PAUSED);
       }
-    } finally {
-      replacing = false;
-    }
+    });
   }
 
   /** Back from the background: were the layers blanked while away? */
@@ -3356,11 +3346,11 @@
   }
 
   async function restoreAutosaveEntry(entry: AutosaveEntry) {
-    if (replacing) return;
-    const current = beginOpen();
+    if (session.replacing) return;
+    const current = session.beginOpen();
     try {
       const buffer = await loadAutosave(entry.key);
-      if (!current() || replacing) return;
+      if (!current() || session.replacing) return;
       if (!buffer) throw new Error("that copy is gone");
       // An older copy takes the document's place: the latest (with any unsaved edits; paused over
       // blank layers, the newest good copy) is set aside first, or the next autosave overwrote it
@@ -3646,10 +3636,10 @@
     );
   }
 
-  async function pasteImageBlob(blob: Blob, doc: number) {
+  async function pasteImageBlob(blob: Blob, sameDocument: () => boolean) {
     const bmp = await createImageBitmap(blob);
     try {
-      if (doc !== docGeneration || replacing) return;
+      if (!sameDocument() || session.replacing) return;
       if (pixelClipboard && matchesCopy(bmp, pixelClipboard.canvas, pixelClipboard.rect)) {
         pasteInternal();
         return;
@@ -3665,11 +3655,11 @@
    *  <img>) falls back to the last copy made here, and says why. Its rejection used to escape every
    *  paste path: no fallback, only the global handler's lasting "Error —". */
   async function pasteClipboardImage(blob: Blob) {
-    const doc = docGeneration;
+    const sameDocument = session.track();
     try {
-      await pasteImageBlob(blob, doc);
+      await pasteImageBlob(blob, sameDocument);
     } catch (e) {
-      if (doc !== docGeneration || replacing) return;
+      if (!sameDocument() || session.replacing) return;
       console.error("pasting the clipboard image failed", e);
       const what = pasteInternal() ? "pasted the last copy made here" : "nothing pasted";
       const why = e instanceof Error ? e.message : String(e);
@@ -3680,12 +3670,12 @@
   /** Read an image file (or a pasted one) whole — its bytes go into the PSD as the Smart Object's
    *  embedded original — and add it as a reference. */
   async function importReferenceFile(blob: Blob, fileName?: string) {
-    const doc = docGeneration;
+    const sameDocument = session.track();
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    if (doc !== docGeneration || replacing) return;
+    if (!sameDocument() || session.replacing) return;
     const ext = blob.type.startsWith("image/") ? blob.type.slice(6) : "png";
     const src = await decodeRefSource(bytes, fileName ?? `pasted.${ext}`);
-    if (doc !== docGeneration || replacing) {
+    if (!sameDocument() || session.replacing) {
       if (src.image) src.image.width = 0;
       return;
     }
@@ -4487,9 +4477,9 @@
         )
       : null;
     if (!url) return void pasteInternal();
-    const doc = docGeneration;
+    const sameDocument = session.track();
     void fetchImage(url).then(async (blob) => {
-      if (doc !== docGeneration || replacing) return;
+      if (!sameDocument() || session.replacing) return;
       if (blob) return pasteClipboardImage(blob);
       if (!pasteInternal())
         flashStatus(
@@ -4568,7 +4558,7 @@
    *  reference (Edit ▸ Paste also falls back to the internal copy, so it is not obviously this).
    *  `clipboard.read()` is called before any await, so Safari still counts it as the tap's. */
   async function importReferenceFromClipboard() {
-    const doc = docGeneration;
+    const sameDocument = session.track();
     let items: ClipboardItems;
     try {
       if (!navigator.clipboard?.read) throw new Error("unsupported");
@@ -4580,7 +4570,7 @@
       return flashStatus(`Can't read the clipboard (${why}) — try File ▸ Import image…`, 10000);
     }
     const blob = await clipboardImage(items);
-    if (doc !== docGeneration || replacing) return;
+    if (!sameDocument() || session.replacing) return;
     if (blob) {
       try {
         await importReferenceFile(blob);
@@ -4601,7 +4591,7 @@
   }
 
   async function pasteFromMenu() {
-    const doc = docGeneration;
+    const sameDocument = session.track();
     // Why the system clipboard couldn't be read (Chrome: its Clipboard permission blocked or the
     // prompt dismissed) — said out loud, as "Nothing to paste" hid an image the user HAD copied.
     let readError = "";
@@ -4611,12 +4601,12 @@
       const items = await navigator.clipboard.read();
       holds = clipboardTypes(items);
       const blob = await clipboardImage(items);
-      if (doc !== docGeneration || replacing) return;
+      if (!sameDocument() || session.replacing) return;
       if (blob) return void (await pasteClipboardImage(blob));
     } catch (e) {
       readError = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
     }
-    if (doc !== docGeneration || replacing) return;
+    if (!sameDocument() || session.replacing) return;
     const pasted = pasteInternal();
     if (readError) {
       const what = pasted ? "Pasted the last copy made here" : "Nothing pasted";
@@ -5009,7 +4999,7 @@
        taps, as one left the Home Screen app's top edge blurred after it closed (iPadOS). -->
   <div
     class="workspace-layout grid min-h-0 flex-1 overflow-hidden"
-    inert={replacing || !!textDialog || !!filterDialog}
+    inert={workspaceBusy || !!textDialog || !!filterDialog}
     style:grid-template-columns="minmax(0, 1fr) auto"
     style:grid-template-rows="auto auto minmax(0, 1fr)"
     style:grid-template-areas={panelBeside
