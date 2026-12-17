@@ -335,6 +335,7 @@ export function structuralEdit<T>(
       hooks.onHistoryApplied();
     },
     bytes: tilesBytes(tiles) + detachedLayerBytes(beforeTree, afterTree),
+    redoBytes: tilesBytes(tiles) + detachedLayerBytes(afterTree, beforeTree),
   });
   return result;
 }

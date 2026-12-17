@@ -292,6 +292,8 @@
     if (src && layers.isHidden(src)) return flashStatus("Layer is hidden — show it to merge it");
     if (target && layers.isHidden(target))
       return flashStatus("The layer below is hidden — show it to merge onto it");
+    const warning = layers.mergeWarning(layers.activeId);
+    if (warning) return flashStatus(warning);
     settlePending();
     // Merge also writes pixels onto the layer below, so that layer's pixels join the undo step.
     structuralEdit(

@@ -82,3 +82,31 @@ describe("mergeDown", () => {
     expect(below.opacity).toBe(100);
   });
 });
+
+it("refuses a backdrop-dependent merge before touching pixels or removing layers", () => {
+  const { lm, below, above, ops } = twoLayers();
+  above.blend = "multiply";
+  expect(lm.mergeDown(above.id)).toBe(false);
+  above.blend = "normal";
+  below.blend = "screen";
+  expect(lm.mergeDown(above.id)).toBe(false);
+  expect(ops).toEqual([]);
+  expect(lm.flatLayers()).toEqual([below, above]);
+});
+it("refuses to merge under translucent groups", () => {
+  const { lm, above } = twoLayers();
+  lm.tree = [
+    {
+      type: "group",
+      name: "G",
+      id: 3000,
+      opacity: 50,
+      locked: false,
+      visible: true,
+      collapsed: false,
+      children: lm.tree,
+    },
+  ];
+  expect(lm.mergeDown(above.id)).toBe(false);
+  expect(lm.flatLayers()).toHaveLength(2);
+});

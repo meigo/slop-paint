@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { History } from "../history";
 import {
   carryPendingLayer,
+  probeSize,
   formatBytes,
   layerMemoryBytes,
   looksBlanked,
@@ -121,4 +122,11 @@ describe("looksBlanked with a step that changes several layers", () => {
       false,
     );
   });
+});
+
+it("bounds both dimensions of the autosave probe without enlarging small pages", () => {
+  expect(probeSize(1, 8192)).toEqual({ width: 1, height: 256 });
+  expect(probeSize(8192, 1)).toEqual({ width: 256, height: 1 });
+  expect(probeSize(300, 600)).toEqual({ width: 128, height: 256 });
+  expect(probeSize(9, 8)).toEqual({ width: 9, height: 8 });
 });

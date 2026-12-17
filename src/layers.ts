@@ -642,12 +642,11 @@ export class LayerManager {
    *  resampling quality for speed while it moves. A Smart Object distorted in Photoshop (not a
    *  parallelogram) is never re-drawn: one matrix can't, and drawing it from three corners
    *  flattened it for good — it keeps its saved pixels (shifted or resampled with the page). */
-  renderRef(layer: Layer, corners?: Corners, fast = false) {
+  renderRef(layer: Layer, corners?: Corners, fast = false, d = this.dpr) {
     const ref = layer.ref;
     if (!ref?.src.image || !isParallelogram(ref.corners)) return;
     const img = ref.src.image;
     const m = matrixFromCorners(img.width, img.height, corners ?? ref.corners);
-    const d = this.dpr;
     const ctx = layer.ctx;
     ctx.save();
     ctx.resetTransform();
@@ -696,124 +695,102 @@ export class LayerManager {
    *  reference is re-drawn from its original instead, so it loses nothing). */
   setPixelRatio(dpr: number) {
     if (dpr === this.dpr) return;
+    this.resample(this.docWidth, this.docHeight, dpr, "resolution");
+  }
+
+  setDocumentSize(w: number, h: number, anchorX = 0, anchorY = 0) {
+    this.resample(w, h, this.dpr, "canvas", anchorX, anchorY);
+  }
+
+  scaleDocument(w: number, h: number) {
+    this.resample(w, h, this.dpr, "scale");
+  }
+
+  /** Keep original pixels, placements and dimensions intact until all allocations and
+   * renders succeed. WebKit can silently refuse a canvas, so test each one before use. */
+  private resample(
+    w: number,
+    h: number,
+    dpr: number,
+    mode: "resolution" | "canvas" | "scale",
+    anchorX = 0,
+    anchorY = 0,
+  ) {
+    const width = Math.round(w * dpr),
+      height = Math.round(h * dpr);
+    const dx = Math.round((w - this.docWidth) * anchorX * dpr);
+    const dy = Math.round((h - this.docHeight) * anchorY * dpr);
+    const staged: { layer: Layer; next: Layer }[] = [];
+    const allocated = new Set<HTMLCanvasElement>();
+    function allocate(w: number, h: number) {
+      const canvas = document.createElement("canvas");
+      allocated.add(canvas);
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx || !canvasBacked(canvas)) throw new Error("Not enough canvas memory");
+      return { canvas, ctx };
+    }
+    try {
+      for (const layer of this.flatLayers()) {
+        let source = layer.canvas;
+        const steps =
+          mode === "scale"
+            ? halvingSteps(source.width, source.height, width, height)
+            : [{ w: width, h: height }];
+        let result;
+        for (const step of steps) {
+          result = allocate(step.w, step.h);
+          const { ctx } = result;
+          if (mode === "canvas") ctx.drawImage(source, dx, dy);
+          else {
+            ctx.imageSmoothingEnabled = mode === "scale" || source.width >= width;
+            ctx.imageSmoothingQuality = "high";
+            ctx.drawImage(source, 0, 0, step.w, step.h);
+            ctx.imageSmoothingEnabled = true;
+          }
+          if (source !== layer.canvas) {
+            source.width = 0;
+            allocated.delete(source);
+          }
+          source = result.canvas;
+        }
+        const next: Layer = { ...layer, ...result! };
+        next.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (layer.ref) {
+          next.ref = {
+            src: layer.ref.src,
+            corners: layer.ref.corners.map((p) =>
+              mode === "scale"
+                ? { x: (p.x * w) / this.docWidth, y: (p.y * h) / this.docHeight }
+                : { x: p.x + dx / dpr, y: p.y + dy / dpr },
+            ) as Corners,
+          };
+          this.renderRef(next, undefined, false, dpr);
+        }
+        staged.push({ layer, next });
+      }
+    } catch (error) {
+      for (const canvas of allocated) canvas.width = 0;
+      throw error;
+    }
+    this.docWidth = w;
+    this.docHeight = h;
     this.dpr = dpr;
-    const pxW = Math.round(this.docWidth * dpr);
-    const pxH = Math.round(this.docHeight * dpr);
-    for (const layer of this.flatLayers()) {
-      const old = document.createElement("canvas");
-      old.width = layer.canvas.width;
-      old.height = layer.canvas.height;
-      old.getContext("2d")!.drawImage(layer.canvas, 0, 0);
-      layer.canvas.width = pxW;
-      layer.canvas.height = pxH;
-      layer.ctx.resetTransform();
-      // Up nearest-neighbour, as opening a file is: a smoothed scale up blurred the art, and the
-      // next save kept the blur (saves are document pixels). Down smoothed, as a save is.
-      layer.ctx.imageSmoothingEnabled = old.width >= pxW;
-      layer.ctx.imageSmoothingQuality = "high";
-      layer.ctx.drawImage(old, 0, 0, pxW, pxH);
-      layer.ctx.imageSmoothingEnabled = true;
-      layer.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      old.width = 0; // WebKit holds a canvas's pixels until it is collected
-      if (layer.ref) this.renderRef(layer);
+    for (const { layer, next } of staged) {
+      const old = layer.canvas;
+      layer.canvas = next.canvas;
+      layer.ctx = next.ctx;
+      layer.ref = next.ref;
+      old.width = 0;
     }
     this.releaseFloatScratch();
   }
 
-  /**
-   * Set document size and resize all layer canvases to match.
-   * anchorX/anchorY: 0=left/top, 0.5=center, 1=right/bottom
-   */
-  setDocumentSize(docW: number, docH: number, anchorX = 0, anchorY = 0) {
-    const oldW = this.docWidth;
-    const oldH = this.docHeight;
-    this.docWidth = docW;
-    this.docHeight = docH;
-    const dpr = this.dpr;
-    const pxW = Math.round(docW * dpr);
-    const pxH = Math.round(docH * dpr);
-    // Offset to place old content at anchor position
-    const offsetX = Math.round((docW - oldW) * anchorX * dpr);
-    const offsetY = Math.round((docH - oldH) * anchorY * dpr);
-
-    for (const layer of this.flatLayers()) {
-      const tmp = document.createElement("canvas");
-      tmp.width = layer.canvas.width;
-      tmp.height = layer.canvas.height;
-      tmp.getContext("2d")!.drawImage(layer.canvas, 0, 0);
-
-      layer.canvas.width = pxW;
-      layer.canvas.height = pxH;
-      layer.ctx.resetTransform();
-      layer.ctx.drawImage(tmp, offsetX, offsetY);
-      layer.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      tmp.width = 0; // WebKit holds a canvas's pixels until it is collected
-      // A reference moves with its pixels, and is re-drawn whole (the resize may have cut it).
-      if (layer.ref) {
-        const dx = offsetX / dpr;
-        const dy = offsetY / dpr;
-        layer.ref = {
-          src: layer.ref.src,
-          corners: layer.ref.corners.map((p) => ({ x: p.x + dx, y: p.y + dy })) as Corners,
-        };
-        this.renderRef(layer);
-      }
-    }
-  }
-
-  /**
-   * Scale the whole document to `docW`×`docH` (2026-10-02, Document ▸ Resize… in Scale mode):
-   * every layer's pixels are resampled to the new size — through halving steps for a large shrink
-   * (`halvingSteps`), so it doesn't alias — and every reference keeps its place, its corners scaled
-   * with the page and re-drawn from its original, so it stays sharp. `setDocumentSize` is the other
-   * mode: it crops or extends around an anchor and moves nothing.
-   */
-  scaleDocument(docW: number, docH: number) {
-    const sx = docW / this.docWidth;
-    const sy = docH / this.docHeight;
-    this.docWidth = docW;
-    this.docHeight = docH;
-    const dpr = this.dpr;
-    const pxW = Math.round(docW * dpr);
-    const pxH = Math.round(docH * dpr);
-
-    for (const layer of this.flatLayers()) {
-      let src: HTMLCanvasElement = document.createElement("canvas");
-      src.width = layer.canvas.width;
-      src.height = layer.canvas.height;
-      src.getContext("2d")!.drawImage(layer.canvas, 0, 0);
-      const steps = halvingSteps(src.width, src.height, pxW, pxH);
-      for (const step of steps.slice(0, -1)) {
-        const next = document.createElement("canvas");
-        next.width = step.w;
-        next.height = step.h;
-        const nctx = next.getContext("2d")!;
-        nctx.imageSmoothingQuality = "high";
-        nctx.drawImage(src, 0, 0, step.w, step.h);
-        src.width = 0; // WebKit holds a canvas's pixels until it is collected
-        src = next;
-      }
-      layer.canvas.width = pxW;
-      layer.canvas.height = pxH;
-      layer.ctx.resetTransform();
-      layer.ctx.imageSmoothingQuality = "high";
-      layer.ctx.drawImage(src, 0, 0, pxW, pxH);
-      layer.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      src.width = 0;
-      if (layer.ref) {
-        layer.ref = {
-          src: layer.ref.src,
-          corners: layer.ref.corners.map((p) => ({ x: p.x * sx, y: p.y * sy })) as Corners,
-        };
-        this.renderRef(layer);
-      }
-    }
-  }
-
-  createLayer(name?: string): Layer {
+  createLayer(name?: string, w = this.docWidth, h = this.docHeight): Layer {
     const canvas = document.createElement("canvas");
-    const pxW = Math.round(this.docWidth * this.dpr);
-    const pxH = Math.round(this.docHeight * this.dpr);
+    const pxW = Math.round(w * this.dpr);
+    const pxH = Math.round(h * this.dpr);
     canvas.width = pxW;
     canvas.height = pxH;
     const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
@@ -1008,6 +985,23 @@ export class LayerManager {
     return dup;
   }
 
+  /** A blend can depend on pixels outside the pair. A translucent group also
+   * applies its alpha to each child separately, which changes after merging. */
+  mergeWarning(id: number): string | null {
+    const at = locateNode(this.tree, id);
+    if (!at || at.index === 0) return null;
+    const pair = at.siblings.slice(at.index - 1, at.index + 1);
+    if (pair.some((n) => n.type === "layer" && n.blend && n.blend !== "normal"))
+      return "Merge would change the blend — set both layers to Normal first";
+    let group = at.group;
+    while (group) {
+      if (group.opacity !== 100)
+        return "Merge would change the appearance — set group opacity to 100% first";
+      group = locateNode(this.tree, group.id)?.group ?? null;
+    }
+    return null;
+  }
+
   /** Merge the given layer down onto the layer below it */
   mergeDown(id: number): boolean {
     const loc = this.findParent(id);
@@ -1018,7 +1012,7 @@ export class LayerManager {
 
     // Find the layer below (must be a layer, not a group)
     const below = loc.parent[loc.index - 1];
-    if (below.type !== "layer") return false;
+    if (below.type !== "layer" || this.mergeWarning(id)) return false;
 
     below.ctx.save();
     below.ctx.resetTransform();
@@ -1039,7 +1033,7 @@ export class LayerManager {
     }
     // Draw src onto below
     below.ctx.globalAlpha = src.opacity / 100;
-    // In its blend mode, so the merge looks as the two layers did (a multiply layer multiplies in).
+    // Only Normal pairs reach this point.
     below.ctx.globalCompositeOperation = canvasOp(src.blend);
     below.ctx.drawImage(src.tint ? this.tinted(src.canvas, src.tint) : src.canvas, 0, 0);
     below.ctx.restore();

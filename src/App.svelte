@@ -113,6 +113,7 @@
   import { Selection, type SelectionRect } from "./selection";
   import { MESH_MIN, meshStepBlock } from "./mesh-size";
   import {
+    matchesCopy,
     imageUrlFromClipboard,
     placeExternalImage,
     placeInternalPaste,
@@ -125,7 +126,8 @@
     exportPsd,
     savePsd,
     loadPsd,
-    loadImageDocument,
+    preparePsd,
+    prepareImageDocument,
     isPsdBuffer,
     psdBuffer,
   } from "./export-psd";
@@ -139,6 +141,7 @@
     type AutosaveEntry,
   } from "./persist/autosave";
   import {
+    probeSize,
     carryPendingLayer,
     formatBytes,
     IPAD_MEMORY_WARN_BYTES,
@@ -535,10 +538,22 @@
     // A 1× screen: same resolution, keep undo — the setting is still saved (it wasn't: the toggle
     // came back as it was after a reload).
     if (wantedDpr() === layers.pixelRatio) return debouncedSave();
+    if (!confirmResize(app.docWidth, app.docHeight, wantedDpr())) {
+      app.hiResLayers = !hi;
+      return;
+    }
     endGesture(); // a press still down finishes at the old resolution (see newDocument)
     if (selection?.hasFloating) resolveFloat(true); // a float is at the old resolution
     if (outlineActive()) cancelOutline();
-    layers.setPixelRatio(wantedDpr());
+    try {
+      layers.setPixelRatio(wantedDpr());
+    } catch {
+      app.hiResLayers = !hi;
+      return flashStatus(
+        "Couldn’t change resolution — the original layers are intact. Try a smaller document.",
+        10000,
+      );
+    }
     history.clear(); // snapshots are the old resolution
     resizeCanvas();
     layers.composite();
@@ -1116,6 +1131,17 @@
    *  file dialog or a permission prompt before it encodes: with another document there by then,
    *  it wrote the new one over the old one's file, and Save as linked it to that file. */
   let docGeneration = 0;
+  let replacing = $state(false);
+  let startupDone: Promise<void> = Promise.resolve();
+  let pendingSave: Promise<boolean> = Promise.resolve(true);
+  let protectedSource: FileSystemFileHandle | null = null;
+  let openRequest = 0;
+
+  function beginOpen() {
+    const request = ++openRequest;
+    const doc = docGeneration;
+    return () => request === openRequest && doc === docGeneration;
+  }
 
   function doSavePsd() {
     if (!layers) return;
@@ -1137,13 +1163,23 @@
     const doc = docGeneration;
     let handle: FileSystemFileHandle | null;
     try {
-      handle = await pickSaveFile(`${sanitizeFilename(app.projectName)}.psd`);
+      handle = await pickSaveFile(
+        `${sanitizeFilename(app.projectName)}${protectedSource ? "-copy" : ""}.psd`,
+      );
+      if (handle && protectedSource && (await handle.isSameEntry(protectedSource))) {
+        flashStatus(
+          "Choose another file to preserve the original PSD’s unsupported features.",
+          10000,
+        );
+        return;
+      }
     } catch (e) {
       flashStatus(`Couldn't save — ${e instanceof Error ? e.message : String(e)}`, 10000);
       return;
     }
     if (!handle || !(await writeDocTo(handle, doc))) return;
     if (doc !== docGeneration) return; // replaced during the write: that file isn't this document's
+    protectedSource = null;
     docFile = handle;
     app.projectName = nameFromFile(handle.name);
   }
@@ -1208,34 +1244,62 @@
     shareFileReady = file;
   }
 
-  function newDocument(width: number, height: number, name: string) {
-    if (!layers) return;
-    app.projectName = name.trim() || "untitled";
-    docFile = null; // a new document has no file until it's saved
-    // A press still down (the dialog's OK by touch while the Pencil rests) finishes on the old
-    // document: its stroke kept drawing on a removed layer, or a drag landed on the new one.
-    endGesture();
+  async function newDocument(width: number, height: number, name: string) {
+    if (!layers || replacing) return;
+    const current = beginOpen();
+    let bg: Layer, top: Layer;
+    try {
+      bg = layers.createLayer("Background", width, height);
+      top = layers.createLayer("Layer 1", width, height);
+      for (const l of [bg, top]) {
+        l.ctx.resetTransform();
+        if (!canvasBacked(l.canvas)) throw new Error();
+        l.ctx.scale(docDpr(), docDpr());
+      }
+      bg.ctx.fillStyle = "#ffffff";
+      bg.ctx.fillRect(0, 0, width, height);
+    } catch {
+      return flashStatus("Not enough memory to create this document. Try a smaller size.", 10000);
+    }
+    try {
+      await keepOutgoing(true);
+    } catch (e) {
+      bg.canvas.width = top.canvas.width = 0;
+      showNewDocDialog = false;
+      return replacementFailed(e);
+    }
+    if (!current()) return;
     if (outlineActive()) cancelOutline();
-    // The outgoing document's unsaved edits are autosaved and that copy set aside before New
-    // forgets the latest (so a reload doesn't bring the old document back).
-    void keepOutgoing(true).catch((e) => console.error("clearing autosave failed", e));
+    docFile = null;
+    app.projectName = name.trim() || "untitled";
+    protectedSource = null;
     docGeneration++;
     app.docWidth = width;
     app.docHeight = height;
-    layers.tree.length = 0;
-    layers.setDocumentSize(width, height);
+    layers.tree = [bg, top];
+    layers.activeId = top.id;
+    layers.docWidth = width;
+    layers.docHeight = height;
     resizeCanvas();
-    // White background layer
-    const bg = layers.addLayer("Background");
-    bg.ctx.fillStyle = "#ffffff";
-    bg.ctx.fillRect(0, 0, width, height);
-    layers.addLayer("Layer 1");
     history.clear(); // a new document starts with nothing to undo
     layers.composite();
     bumpLayerVersion();
     markResampled();
     fitDocumentInView();
     showNewDocDialog = false;
+  }
+
+  function confirmResize(w: number, h: number, dpr: number) {
+    const count = layers.flatLayers().length;
+    const bytes =
+      layerMemoryBytes(count, w, h, dpr) +
+      layerMemoryBytes(count, app.docWidth, app.docHeight, docDpr());
+    return (
+      bytes <= (onAppleTouch ? IPAD_MEMORY_WARN_BYTES : 2 * 1024 ** 3) ||
+      window.confirm(
+        `Resizing keeps the original layers until the new ones are ready. This may need ${formatBytes(bytes)} or more. Continue?`,
+      )
+    );
   }
 
   function resizeDocument(
@@ -1251,16 +1315,23 @@
       showResizeDialog = false;
       return flashStatus("Same size — nothing changed");
     }
+    if (!confirmResize(width, height, docDpr())) return;
     endGesture(); // a press still down finishes at the old size (see newDocument)
     if (outlineActive()) cancelOutline();
     // A float and its Cancel snapshot are in the old canvas's coordinates: Apply landed off by the
     // anchor shift, Cancel wrote the old snapshot back at 0,0. Apply it first, as Sharp layers does.
     if (selection?.hasFloating) resolveFloat(true);
+    try {
+      if (mode === "scale") layers.scaleDocument(width, height);
+      else layers.setDocumentSize(width, height, anchorX, anchorY);
+    } catch {
+      return flashStatus(
+        "Resize failed — the original layers are intact. Try a smaller size or turn off Sharp layers.",
+        10000,
+      );
+    }
     app.docWidth = width;
     app.docHeight = height;
-    // Scale resamples every layer to the new size; Canvas crops or extends around the anchor.
-    if (mode === "scale") layers.scaleDocument(width, height);
-    else layers.setDocumentSize(width, height, anchorX, anchorY);
     history.clear(); // snapshots are the old canvas size
     resizeCanvas();
     layers.composite();
@@ -1273,14 +1344,17 @@
   /** Open a project: through the file dialog where the page can keep the file (then Save writes
    *  back to it), else the plain file input. */
   async function doOpenPsd() {
+    if (replacing) return;
     if (!fileAccessAvailable()) {
       fileInputEl?.click();
       return;
     }
+    const current = beginOpen();
     try {
       const handle = await pickOpenFile();
-      if (handle) openProjectFile(await handle.getFile(), handle);
+      if (handle && current()) openProjectFile(await handle.getFile(), handle, current);
     } catch (e) {
+      if (!current()) return;
       flashStatus(`Couldn't open — ${e instanceof Error ? e.message : String(e)}`, 10000);
     }
   }
@@ -1288,17 +1362,18 @@
   function handleFileLoad() {
     const file = fileInputEl?.files?.[0];
     fileInputEl.value = "";
-    if (file) openProjectFile(file, null);
+    if (file && !replacing) openProjectFile(file, null);
   }
 
   /** Load a PSD as the document, or an image as a new document at its size. `handle` is the file it
    *  came from (Chrome/Edge), which Save then writes back to — a PSD's only: Save would write a PSD
    *  over the image; null for the file input, whose files can't be written. */
-  function openProjectFile(file: File, handle: FileSystemFileHandle | null) {
-    if (!layers) return;
+  function openProjectFile(file: File, handle: FileSystemFileHandle | null, current = beginOpen()) {
+    if (!layers || replacing || !current()) return;
     const reader = new FileReader();
     // A file that can't be read or parsed said nothing at all before: say what went wrong.
     const failed = (e: unknown) => {
+      if (!current()) return;
       console.error(`opening "${file.name}" failed`, e);
       flashStatus(
         `Couldn't open ${file.name}${e instanceof Error && e.message ? ` — ${e.message}` : ""}`,
@@ -1307,6 +1382,7 @@
     };
     reader.onerror = () => failed(reader.error);
     reader.onload = async () => {
+      if (!current()) return;
       const buffer = reader.result as ArrayBuffer;
       const psd = isPsdBuffer(buffer);
       // An image is decoded before anything changes, so one the browser can't read (or too big
@@ -1324,7 +1400,8 @@
           return failed(new Error(`${w}×${h} px — a document is at most ${MAX_DOC_PX} a side`));
         }
       }
-      if (!layers) return image?.close();
+      if (!layers || replacing || !current()) return image?.close();
+      let copy = false;
       let size: { width: number; height: number };
       // `readPsd` parses the whole file before `loadPsd` touches the layers, so a damaged file
       // fails here with the open document unchanged.
@@ -1333,15 +1410,29 @@
       // is cancelled once the file has loaded, just before the swap — a file that fails to load
       // leaves the dialog and its work alone. Then the outgoing document's unsaved edits are
       // autosaved and that copy set aside, while its layers are still there.
-      const closeDialogs = () => {
+      try {
+        const commit = image
+          ? prepareImageDocument(image, layers)
+          : preparePsd(buffer, layers, docDpr(), bumpLayerVersion, refDecodeFailed, {
+              checkMemory(bytes) {
+                const limit = onAppleTouch ? IPAD_MEMORY_WARN_BYTES : 2 * 1024 ** 3;
+                if (
+                  bytes > limit &&
+                  !window.confirm(
+                    `Opening this PSD may use ${formatBytes(bytes)} or more and could close this tab. Open anyway?`,
+                  )
+                )
+                  throw new Error("cancelled before decoding layers");
+              },
+              requireCopy() {
+                copy = true;
+              },
+            });
         if (filterDialog) cancelFilter();
         if (textDialog) cancelText();
-        void keepOutgoing().catch((e) => console.error("setting the autosave aside failed", e));
-      };
-      try {
-        size = image
-          ? loadImageDocument(image, layers, closeDialogs)
-          : loadPsd(buffer, layers, docDpr(), bumpLayerVersion, refDecodeFailed, closeDialogs);
+        await keepOutgoing();
+        if (!current()) return;
+        size = commit();
       } catch (e) {
         failed(e);
         return;
@@ -1350,7 +1441,13 @@
       }
       if (outlineActive()) cancelOutline();
       app.projectName = nameFromFile(file.name);
-      docFile = psd ? handle : null;
+      protectedSource = copy ? handle : null;
+      docFile = psd && !copy ? handle : null;
+      if (copy)
+        flashStatus(
+          "Some PSD features cannot be preserved. Save a copy to keep the original intact.",
+          12000,
+        );
       docGeneration++;
       const { width, height } = size;
       history.clear(); // the stack's commands point at the layers this just replaced
@@ -2233,6 +2330,7 @@
   /** A modal dialog is open: it owns the keyboard and the clipboard. */
   function dialogOpen(): boolean {
     return !!(
+      replacing ||
       showNewDocDialog ||
       showResizeDialog ||
       showSettingsDialog ||
@@ -2486,11 +2584,15 @@
     void app.pixelVersion;
     void app.docWidth;
     void app.docHeight;
+    scheduleAutosave();
+  });
+
+  function scheduleAutosave() {
     if (!autosaveReady) return;
     autosaveDirty = true;
     clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(autosaveWhenQuiet, 3000);
-  });
+  }
 
   // The tab shows which project is open.
   $effect(() => {
@@ -2927,6 +3029,7 @@
   // The gate stays shut until the startup restore has settled: until then `layers` holds the blank
   // startup document, and a save landing mid-restore would overwrite the user's work with it.
   let autosaveReady = false;
+  let startupFailed = false;
   let autosaveDirty = false;
   let autosaveTimer: ReturnType<typeof setTimeout>;
 
@@ -2978,18 +3081,24 @@
     flushAutosave();
   }
 
-  function flushAutosave() {
-    if (!autosaveReady || !autosaveDirty || !layers) return;
+  function flushAutosave(outgoing = false): Promise<boolean> {
+    if (!autosaveReady || !autosaveDirty || !layers || (replacing && !outgoing)) return pendingSave;
     // The text dialog previews into its layer with no undo step until OK, and an empty text
     // previews an empty layer: the guard took that for a blanking (its dialog opened under the
     // text one). Saved once it closes — the text dialog's OK and Cancel bump the layer version,
     // which schedules the save; the filter dialog's close re-arms it (`endFilter`).
-    if (textDialog || filterDialog) return; // (the filter dialog previews the same way)
+    if (textDialog || filterDialog) return Promise.resolve(false); // (the filter dialog previews the same way)
     // Paused over blank layers (the dialog closed without a choice): say so again at each save it
     // skips — a later status message had wiped the first notice, and work went unsaved silently.
-    if (autosaveHalted) return flashStatus(AUTOSAVE_PAUSED, 0);
+    if (autosaveHalted) {
+      flashStatus(AUTOSAVE_PAUSED, 0);
+      return Promise.resolve(false);
+    }
     const inked = inkedLayerIds();
-    if (blankedSince(inked)) return haltForBlankLayers();
+    if (blankedSince(inked)) {
+      haltForBlankLayers();
+      return Promise.resolve(false);
+    }
     autosaveDirty = false;
     let buffer: ArrayBuffer;
     try {
@@ -2999,7 +3108,7 @@
       autosaveDirty = true;
       console.error("autosave encode failed", e);
       autosaveFailing(e);
-      return;
+      return Promise.resolve(false);
     }
     inkedAtSave = inked;
     historyAtSave = history.layerChanges;
@@ -3009,9 +3118,10 @@
       layerCount: layers.flatLayers().length,
       inkedCount: inked.size,
     };
-    void saveAutosave(buffer, meta).then(
+    pendingSave = saveAutosave(buffer, meta).then(
       () => {
         clearSticky("Autosave is failing");
+        return true;
       },
       (e) => {
         // Keep it dirty so the next change or the hide-flush retries, and SAY so: a silent
@@ -3019,8 +3129,10 @@
         autosaveDirty = true;
         console.error("autosave failed", e);
         autosaveFailing(e);
+        return false;
       },
     );
+    return pendingSave;
   }
 
   /** A lasting "Autosave is failing" (cleared by the next save that works). */
@@ -3040,14 +3152,18 @@
       const buffer = await loadAutosave();
       // The app takes input while the copy is read: work begun meanwhile (a stroke, New, Open)
       // isn't replaced by it. The stored copy becomes a checkpoint before autosave takes its slot.
-      if (buffer && (gesture || history.canUndo || history.canRedo || doc !== docGeneration)) {
+      if (
+        buffer &&
+        (replacing || gesture || history.canUndo || history.canRedo || doc !== docGeneration)
+      ) {
         await setLatestAside("checkpoint");
         flashStatus(
           "Kept what you just started — the autosaved drawing is in File ▸ Restore autosave…",
           10000,
         );
-      } else if (buffer) loadAutosaveBuffer(buffer);
-      else markSaved();
+      } else if (buffer) {
+        loadAutosaveBuffer(buffer);
+      } else markSaved();
       return true;
     } catch (e) {
       console.error("autosave restore failed", e);
@@ -3067,6 +3183,7 @@
     endGesture(); // a press still down finishes on the old document, not the new one
     const { width, height } = loadPsd(buffer, layers, dpr, bumpLayerVersion, refDecodeFailed);
     if (outlineActive()) cancelOutline();
+    protectedSource = null;
     docFile = null; // it may not match the file the document came from
     docGeneration++;
     history.clear(); // restored document: nothing from this session to undo
@@ -3111,8 +3228,7 @@
   function probeInked(): Set<number> {
     const out = new Set<number>();
     if (!layers) return out;
-    const W = 256;
-    const H = Math.max(1, Math.round((W * app.docHeight) / app.docWidth));
+    const { width: W, height: H } = probeSize(app.docWidth, app.docHeight);
     probeCanvas ??= document.createElement("canvas");
     probeCanvas.width = W;
     probeCanvas.height = H;
@@ -3184,26 +3300,42 @@
     };
   }
 
-  /** Another document is about to take this one's place (New, Open, an older autosave restored);
-   *  call it while the layers are still the outgoing ones. Its unsaved edits are autosaved now and
-   *  that latest copy becomes a checkpoint, so it stays in File ▸ Restore autosave… (the next
-   *  document's saves take the latest slot, and New forgets it: `clear`). With the layers blank —
-   *  autosave paused, or about to be — nothing is saved: the latest is the copy the pause
-   *  protects, set aside in the kept slot, and autosave runs again once that worked (on a failure
-   *  it stays paused, as resuming could overwrite that copy). Off for the session (the startup
-   *  restore failed), the latest is work that couldn't be loaded: left alone. */
-  function keepOutgoing(clear = false): Promise<void> {
-    if (!autosaveReady || !layers) return Promise.resolve();
-    // (An open text or filter dialog previews into its layer: no probe, no save — see flushAutosave.)
-    const blank = autosaveHalted || (!textDialog && !filterDialog && blankedSince(inkedLayerIds()));
-    if (!blank) flushAutosave();
-    const pause = haltCount;
-    return setLatestAside(blank ? "kept" : "checkpoint", clear).then(() => {
-      // Only the pause seen here: the next document may have paused anew (`markResampled`).
-      if (!autosaveHalted || pause !== haltCount) return;
-      autosaveHalted = false;
-      clearSticky(AUTOSAVE_PAUSED);
-    });
+  function replacementFailed(e: unknown) {
+    flashStatus(
+      `Kept the current drawing — ${e instanceof Error ? e.message : String(e)}. Save it manually and retry.`,
+      10000,
+    );
+  }
+
+  /** Do not swap or clear history until both the write and the checkpoint committed.
+   * Keep the workspace inert across the asynchronous boundary so no edits slip in. */
+  async function keepOutgoing(clear = false) {
+    if (replacing) throw new Error("another document change is in progress");
+    replacing = true;
+    try {
+      endGesture();
+      await startupDone;
+      if (startupFailed) {
+        await setLatestAside("checkpoint");
+        startupFailed = false;
+        autosaveReady = true;
+        clearSticky("Couldn't load your autosaved work");
+        // The failed startup copy is safe now. Do not save an untouched startup page over it.
+        if (!history.canUndo && !history.canRedo && !selection?.hasFloating) return;
+        autosaveDirty = true;
+      }
+      const blank = autosaveHalted || blankedSince(inkedLayerIds());
+      if (!blank && !(await flushAutosave(true)))
+        throw new Error("could not save the current drawing");
+      const pause = haltCount;
+      await setLatestAside(blank ? "kept" : "checkpoint", clear);
+      if (autosaveHalted && pause === haltCount) {
+        autosaveHalted = false;
+        clearSticky(AUTOSAVE_PAUSED);
+      }
+    } finally {
+      replacing = false;
+    }
   }
 
   /** Back from the background: were the layers blanked while away? */
@@ -3224,14 +3356,19 @@
   }
 
   async function restoreAutosaveEntry(entry: AutosaveEntry) {
+    if (replacing) return;
+    const current = beginOpen();
     try {
       const buffer = await loadAutosave(entry.key);
+      if (!current() || replacing) return;
       if (!buffer) throw new Error("that copy is gone");
       // An older copy takes the document's place: the latest (with any unsaved edits; paused over
       // blank layers, the newest good copy) is set aside first, or the next autosave overwrote it
       // — after reading the chosen copy, which may be in the slot this replaces; if that fails,
-      // nothing is replaced. Going back to the latest itself keeps neither.
-      if (entry.key !== LATEST_KEY) await keepOutgoing();
+      // nothing is replaced. A clean document already at Latest needs no extra checkpoint.
+      if (entry.key !== LATEST_KEY || !autosaveReady || autosaveDirty || selection?.hasFloating)
+        await keepOutgoing();
+      if (!current()) return;
       const whole = loadAutosaveBuffer(buffer);
       app.projectName = entry.projectName;
       if (!whole) return; // layers came out empty: paused, with this dialog (`markResampled`)
@@ -3509,20 +3646,17 @@
     );
   }
 
-  async function pasteImageBlob(blob: Blob) {
+  async function pasteImageBlob(blob: Blob, doc: number) {
     const bmp = await createImageBitmap(blob);
-    // Our own copy comes back from the system clipboard at document size: prefer the internal one,
-    // which keeps its position and full resolution.
-    if (
-      pixelClipboard &&
-      bmp.width === Math.round(pixelClipboard.rect.w) &&
-      bmp.height === Math.round(pixelClipboard.rect.h)
-    ) {
+    try {
+      if (doc !== docGeneration || replacing) return;
+      if (pixelClipboard && matchesCopy(bmp, pixelClipboard.canvas, pixelClipboard.rect)) {
+        pasteInternal();
+        return;
+      }
+    } finally {
       bmp.close();
-      pasteInternal();
-      return;
     }
-    bmp.close();
     // An image from another app is a reference (as in slop-animator), not pixels for this layer.
     await importReferenceFile(blob); // a clipboard file is always "image.png": the layer is "ref"
   }
@@ -3531,9 +3665,11 @@
    *  <img>) falls back to the last copy made here, and says why. Its rejection used to escape every
    *  paste path: no fallback, only the global handler's lasting "Error —". */
   async function pasteClipboardImage(blob: Blob) {
+    const doc = docGeneration;
     try {
-      await pasteImageBlob(blob);
+      await pasteImageBlob(blob, doc);
     } catch (e) {
+      if (doc !== docGeneration || replacing) return;
       console.error("pasting the clipboard image failed", e);
       const what = pasteInternal() ? "pasted the last copy made here" : "nothing pasted";
       const why = e instanceof Error ? e.message : String(e);
@@ -3544,9 +3680,16 @@
   /** Read an image file (or a pasted one) whole — its bytes go into the PSD as the Smart Object's
    *  embedded original — and add it as a reference. */
   async function importReferenceFile(blob: Blob, fileName?: string) {
+    const doc = docGeneration;
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (doc !== docGeneration || replacing) return;
     const ext = blob.type.startsWith("image/") ? blob.type.slice(6) : "png";
-    importReference(await decodeRefSource(bytes, fileName ?? `pasted.${ext}`), fileName);
+    const src = await decodeRefSource(bytes, fileName ?? `pasted.${ext}`);
+    if (doc !== docGeneration || replacing) {
+      if (src.image) src.image.width = 0;
+      return;
+    }
+    importReference(src, fileName);
   }
 
   /**
@@ -3559,6 +3702,7 @@
   function importReference(src: RefSource, fileName?: string) {
     if (!layers || !selection) return;
     if (previewDialogOpen()) return flashStatus(PASTE_IN_DIALOG);
+    endGesture();
     if (outlineActive()) cancelOutline();
     if (selection.hasFloating) selection.commit(); // a float belongs to the layer it came from
     const rect = placeExternalImage(src.width, src.height, app.docWidth, app.docHeight);
@@ -4343,7 +4487,9 @@
         )
       : null;
     if (!url) return void pasteInternal();
+    const doc = docGeneration;
     void fetchImage(url).then(async (blob) => {
+      if (doc !== docGeneration || replacing) return;
       if (blob) return pasteClipboardImage(blob);
       if (!pasteInternal())
         flashStatus(
@@ -4422,6 +4568,7 @@
    *  reference (Edit ▸ Paste also falls back to the internal copy, so it is not obviously this).
    *  `clipboard.read()` is called before any await, so Safari still counts it as the tap's. */
   async function importReferenceFromClipboard() {
+    const doc = docGeneration;
     let items: ClipboardItems;
     try {
       if (!navigator.clipboard?.read) throw new Error("unsupported");
@@ -4433,6 +4580,7 @@
       return flashStatus(`Can't read the clipboard (${why}) — try File ▸ Import image…`, 10000);
     }
     const blob = await clipboardImage(items);
+    if (doc !== docGeneration || replacing) return;
     if (blob) {
       try {
         await importReferenceFile(blob);
@@ -4453,6 +4601,7 @@
   }
 
   async function pasteFromMenu() {
+    const doc = docGeneration;
     // Why the system clipboard couldn't be read (Chrome: its Clipboard permission blocked or the
     // prompt dismissed) — said out loud, as "Nothing to paste" hid an image the user HAD copied.
     let readError = "";
@@ -4462,10 +4611,12 @@
       const items = await navigator.clipboard.read();
       holds = clipboardTypes(items);
       const blob = await clipboardImage(items);
+      if (doc !== docGeneration || replacing) return;
       if (blob) return void (await pasteClipboardImage(blob));
     } catch (e) {
       readError = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
     }
+    if (doc !== docGeneration || replacing) return;
     const pasted = pasteInternal();
     if (readError) {
       const what = pasted ? "Pasted the last copy made here" : "Nothing pasted";
@@ -4624,12 +4775,19 @@
     bg.ctx.fillRect(0, 0, app.docWidth, app.docHeight);
     layers.addLayer("Layer 1");
     loadSettings();
-    layers.setPixelRatio(wantedDpr()); // the saved layer resolution, before anything is drawn or restored
+    try {
+      layers.setPixelRatio(wantedDpr());
+    } catch {
+      app.hiResLayers = false;
+      flashStatus("Not enough memory for Sharp layers — using document pixels.", 10000);
+    }
     resizeCanvas();
     updateCursor();
     layersReady = true;
-    void restoreAutosave().then((ok) => {
+    startupDone = restoreAutosave().then((ok) => {
       autosaveReady = ok;
+      startupFailed = !ok;
+      if (ok && (history.canUndo || history.canRedo)) scheduleAutosave();
     });
     // After layout settles, center the document in the viewport
     requestAnimationFrame(() => {
@@ -4851,7 +5009,7 @@
        taps, as one left the Home Screen app's top edge blurred after it closed (iPadOS). -->
   <div
     class="workspace-layout grid min-h-0 flex-1 overflow-hidden"
-    inert={!!textDialog || !!filterDialog}
+    inert={replacing || !!textDialog || !!filterDialog}
     style:grid-template-columns="minmax(0, 1fr) auto"
     style:grid-template-rows="auto auto minmax(0, 1fr)"
     style:grid-template-areas={panelBeside

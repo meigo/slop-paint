@@ -182,16 +182,16 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 - Visibility, lock, **alpha lock** (paint only over existing pixels), opacity per layer and per group;
   locking a group locks everything in it (new, duplicated and imported layers go beside a locked group,
   not into it)
-- Duplicate a layer or a whole group, merge down (keeps the look of the two, the lower layer's opacity included; not
-  from or onto a hidden layer); a resizable panel with thumbnails and a properties strip for the selected
-  row
+- Duplicate a layer or a whole group in the resizable layer panel. Merge Down preserves the lower
+  layer’s opacity and tint. Both layers must be visible, unlocked and set to Normal, with all parent
+  groups at 100% opacity. Bake a reference before merging onto it.
 - Spine tags on layer and group names: `[slot]`, `[skin]`, `[bone]`, `[mesh]`, `[merge]`, `[ignore]`;
   not using Spine? **Edit ▸ Settings…** hides the tag controls
 
 **Undo**
 
 - One undo stack for the whole document — strokes, fills, transforms, layer edits, renames,
-  visibility, opacity and locks — 50 steps or 256 MB of snapshots
+  visibility, opacity and locks — 50 steps or 256 MiB of snapshots and detached layers across undo and redo. The immediate reverse action stays available even if it exceeds the budget.
 
 **View**
 
@@ -209,14 +209,16 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 - **Document ▸ Resize…**: scale the whole drawing to a new size, or crop / extend the canvas around
   it at an anchor; **Keep ratio** fills in the other side as you type
 - **PSD is the project format** — save and open round-trip the layer tree, names, opacity, visibility,
-  tints, groups, reference Smart Objects and text layers, and open PSDs from Photoshop, GIMP and others
+  layer and group locks, alpha locks, tints, groups, reference Smart Objects and text layers, and open PSDs from Photoshop, GIMP and others
 - **File ▸ Open** also takes an image (PNG, JPEG, WebP, …): it starts a new document at the image's
   size, the image as the Background layer with an empty Layer 1 on top. Save then asks where to
   save the PSD, never over the image
 - A file dragged onto the app does nothing (the browser used to open it in place of the app): use
   **File ▸ Open** or **File ▸ Import image…**
 - **Chrome and Edge on desktop:** Save writes back to the project's file (asking where only the
-  first time), **Save as…** picks a new one, and a file you open saves back to itself. Elsewhere
+  first time). **Save as…** picks a new one. If Open detects unsupported features such as masks or
+  adjustment layers, Save asks for a different file to protect the original. Keep backups of PSDs
+  from other editors because some features may go undetected. Elsewhere
   Save downloads the PSD — in Safari, Settings ▸ General ▸ File download location ▸ "Ask for each
   download" gives a name and folder dialog
 - Export a flattened **PNG** or a **PSD** for Spine (groups become PSD folders, layer order is draw
@@ -224,7 +226,8 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 - **Autosave** to the browser (IndexedDB) a few seconds after each change — waiting while you draw —
   and when the tab is hidden, restored on the next visit. It also keeps copies from up to 15
   minutes back: **File ▸ Restore autosave…**. New, Open and restoring an older copy first save the
-  drawing you leave as one of those copies
+  drawing you leave as one of those copies. If that save fails, the current drawing stays open. If startup recovery fails, autosave pauses until
+  you create, open or restore a document and the earlier copy has been set aside safely
 - If the layers ever come back **blank** (an iPad can reclaim the memory of an app left in the
   background), autosave stops before it overwrites the saved copy and offers to restore it. The
   Document menu shows how much memory the layers take, and warns on iPad when it's a lot

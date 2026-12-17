@@ -1,4 +1,5 @@
 import { writePsd, readPsd, type Psd, type Layer as PsdLayer, type LinkedFile } from "ag-psd";
+import { needsPsdCopy, psdImportBytes } from "./psd-import";
 import { downloadBlob } from "./download";
 import {
   layersLeftAfter,
@@ -41,6 +42,7 @@ export function psdBuffer(manager: LayerManager, trim: boolean): ArrayBuffer {
         return {
           name: node.name,
           opened: !node.collapsed,
+          protected: !trim && node.locked ? { composite: true, position: true } : undefined,
           hidden: !node.visible,
           opacity: node.opacity / 100,
           children: buildChildren(node.children),
@@ -68,6 +70,16 @@ export function psdBuffer(manager: LayerManager, trim: boolean): ArrayBuffer {
       const out: PsdLayer = {
         name: node.name,
         canvas: cvs,
+        ...(!trim && (node.locked || node.alphaLock)
+          ? {
+              protected: {
+                composite: node.locked,
+                position: node.locked,
+                transparency: node.alphaLock,
+              },
+              transparencyProtected: node.alphaLock,
+            }
+          : {}),
         opacity: node.opacity / 100,
         hidden: !node.visible,
         blendMode: (node.blend ?? "normal") as PsdLayer["blendMode"],
@@ -119,7 +131,12 @@ export function savePsd(manager: LayerManager, filename: string = "project.psd")
  * Load a PSD file and rebuild the layer tree.
  * Returns the PSD dimensions so the caller can resize the canvas if needed.
  */
-export function loadPsd(
+export function loadPsd(...args: Parameters<typeof preparePsd>) {
+  return preparePsd(...args)();
+}
+
+/** Build the document now. Commit only after the outgoing drawing is safe. */
+export function preparePsd(
   buffer: ArrayBuffer,
   manager: LayerManager,
   dpr: number,
@@ -127,12 +144,14 @@ export function loadPsd(
   onRefDecoded?: () => void,
   /** Called with a reference's name when its original can't be decoded. */
   onRefFailed?: (name: string) => void,
-  /** Called once the new tree is built, just before it replaces the open one (not on a failure). */
-  beforeSwap?: () => void,
-): { width: number; height: number } {
+  inspect?: { checkMemory(bytes: number): void; requireCopy(): void },
+) {
+  const bytes = psdImportBytes(buffer, dpr);
+  inspect?.checkMemory(bytes);
   // No thumbnail (unused), and no composite when the file has layers (ag-psd still reads it for a
   // flat file, which needs it): each was another decoded image held through the open.
   const psd = readPsd(buffer, { skipThumbnail: true, skipCompositeImageData: true });
+  if (inspect && needsPsdCopy(psd)) inspect.requireCopy();
   const w = psd.width;
   const h = psd.height;
   // Smart Objects become references again. Their originals decode in the background, one decode
@@ -155,7 +174,7 @@ export function loadPsd(
         opacity: Math.round((psdLayer.opacity ?? 1) * 100),
         children: [],
         collapsed: !(psdLayer.opened ?? true),
-        locked: false,
+        locked: !!(psdLayer.protected?.composite || psdLayer.protected?.position),
       };
       for (const child of psdLayer.children) {
         const node = buildNode(child);
@@ -197,8 +216,8 @@ export function loadPsd(
         ctx,
         visible: !psdLayer.hidden,
         opacity: Math.round((psdLayer.opacity ?? 1) * 100),
-        locked: false,
-        alphaLock: false,
+        locked: !!(psdLayer.protected?.composite || psdLayer.protected?.position),
+        alphaLock: !!(psdLayer.protected?.transparency || psdLayer.transparencyProtected),
         blend: layerBlendFromPsd(psdLayer.blendMode),
         tint: tintFromPsd(psdLayer.effects),
       };
@@ -212,20 +231,6 @@ export function loadPsd(
     }
   }
 
-  /** A layer at the FILE's size: createLayer sizes it from the manager's document size, which is
-   *  still the OLD one here (a flat image came in stretched to it). The caller sets it for good. */
-  function fileSizedLayer(name: string): Layer {
-    const [oldW, oldH] = [manager.docWidth, manager.docHeight];
-    manager.docWidth = w;
-    manager.docHeight = h;
-    try {
-      return manager.createLayer(name);
-    } finally {
-      manager.docWidth = oldW; // a failure leaves the open document as it was
-      manager.docHeight = oldH;
-    }
-  }
-
   // `children` is [] for a file whose layer section holds no records: that one is flat too.
   if (psd.children?.length) {
     for (const child of psd.children) {
@@ -234,22 +239,23 @@ export function loadPsd(
     }
   } else if (psd.canvas) {
     // No layers, just a flat image (a Photoshop file with only a Background).
-    const layer = fileSizedLayer("Background");
+    const layer = manager.createLayer("Background", w, h);
     layer.ctx.drawImage(psd.canvas, 0, 0);
     tree.push(layer);
   }
   // Nothing to draw on (only empty groups, e.g. a Spine template, or no image at all): the app
   // needs an active layer — without one every tool and the layer strip threw.
-  if (layersLeftAfter(tree, []) === 0) tree.push(fileSizedLayer("Layer 1"));
+  if (layersLeftAfter(tree, []) === 0) tree.push(manager.createLayer("Layer 1", w, h));
 
-  beforeSwap?.();
-  manager.tree = tree;
-  // Set active to the topmost layer
-  const flat = manager.flatLayers();
-  manager.activeId = flat[flat.length - 1].id;
+  return () => {
+    manager.tree = tree;
+    // Set active to the topmost layer
+    const flat = manager.flatLayers();
+    manager.activeId = flat[flat.length - 1].id;
 
-  decodeOpenedRefs(manager, refSources.values(), onRefDecoded, onRefFailed);
-  return { width: w, height: h };
+    decodeOpenedRefs(manager, refSources.values(), onRefDecoded, onRefFailed);
+    return { width: w, height: h };
+  };
 }
 
 /** A PSD starts with the signature "8BPS"; anything else File ▸ Open is given is tried as an image. */
@@ -261,33 +267,19 @@ export function isPsdBuffer(buffer: ArrayBuffer): boolean {
 /** Open a decoded image as a new document at its size: the image as the Background layer (its
  *  transparency kept, as Photoshop opens a PNG) and an empty Layer 1 above it to draw on, active.
  *  Built aside and swapped in, as `loadPsd`: a canvas the device refuses leaves the open document. */
-export function loadImageDocument(
-  image: ImageBitmap,
-  manager: LayerManager,
-  /** As `loadPsd`'s: just before the new layers replace the open ones. */
-  beforeSwap?: () => void,
-): { width: number; height: number } {
+export function prepareImageDocument(image: ImageBitmap, manager: LayerManager) {
   const w = image.width;
   const h = image.height;
-  const [oldW, oldH] = [manager.docWidth, manager.docHeight];
-  manager.docWidth = w; // createLayer sizes from the manager's document size
-  manager.docHeight = h;
-  let bg: Layer, top: Layer;
-  try {
-    bg = manager.createLayer("Background");
-    // Nearest-neighbour at Sharp layers' 2×, as loadPsd: a save scales back to exactly the image.
-    bg.ctx.imageSmoothingEnabled = false;
-    bg.ctx.drawImage(image, 0, 0, w, h);
-    bg.ctx.imageSmoothingEnabled = true;
-    top = manager.createLayer("Layer 1");
-  } finally {
-    manager.docWidth = oldW; // the caller sets the size for good
-    manager.docHeight = oldH;
-  }
-  beforeSwap?.();
-  manager.tree = [bg, top];
-  manager.activeId = top.id;
-  return { width: w, height: h };
+  const bg = manager.createLayer("Background", w, h);
+  bg.ctx.imageSmoothingEnabled = false;
+  bg.ctx.drawImage(image, 0, 0, w, h);
+  bg.ctx.imageSmoothingEnabled = true;
+  const top = manager.createLayer("Layer 1", w, h);
+  return () => {
+    manager.tree = [bg, top];
+    manager.activeId = top.id;
+    return { width: w, height: h };
+  };
 }
 
 /** Decode the originals of the references an opened PSD brought back, filling in each shared

@@ -5,6 +5,8 @@ export interface Command {
   label?: string;
   /** Retained RAM for this command (e.g. two ImageData copies). Used to evict old pixel undos. */
   bytes?: number;
+  /** Retained bytes after undo, when added layers live only in the redo stack. */
+  redoBytes?: number;
   /** How many layers it can change at once (default 1): a Move of several layers is one step. */
   layers?: number;
 }
@@ -172,7 +174,7 @@ export class History {
   }
 
   push(cmd: Command): void {
-    for (const c of this.redoStack) this.bytes -= c.bytes ?? 0;
+    for (const c of this.redoStack) this.bytes -= c.redoBytes ?? c.bytes ?? 0;
     this.redoStack = [];
     this.undoStack.push(cmd);
     this.layerChanges += cmd.layers ?? 1;
@@ -197,12 +199,28 @@ export class History {
     if (this.bytes < 0) this.bytes = 0;
   }
 
+  // Only the far ends of the stacks can be evicted without breaking the chain.
+  private rebalance(cmd: Command, undone: boolean) {
+    const delta = ((cmd.redoBytes ?? cmd.bytes ?? 0) - (cmd.bytes ?? 0)) * (undone ? 1 : -1);
+    this.bytes += delta;
+    if (delta <= 0) return;
+    while (this.bytes > this.maxBytes) {
+      if (this.redoStack.length > (undone ? 1 : 0)) {
+        const old = this.redoStack.shift()!;
+        this.bytes -= old.redoBytes ?? old.bytes ?? 0;
+      } else if (this.undoStack.length > (undone ? 0 : 1)) {
+        this.bytes -= this.undoStack.shift()!.bytes ?? 0;
+      } else break; // keep the immediate reverse action even if oversized
+    }
+  }
+
   undo(): void {
     const cmd = this.undoStack.pop();
     if (!cmd) return;
     cmd.undo();
     this.layerChanges += cmd.layers ?? 1;
     this.redoStack.push(cmd);
+    this.rebalance(cmd, true);
     this.onChange?.();
   }
 
@@ -212,6 +230,7 @@ export class History {
     cmd.redo();
     this.layerChanges += cmd.layers ?? 1;
     this.undoStack.push(cmd);
+    this.rebalance(cmd, false);
     this.onChange?.();
   }
 

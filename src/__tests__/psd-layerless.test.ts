@@ -2,7 +2,7 @@
 // Node has no DOM: a fake canvas stands in, for ag-psd and for the layers loadPsd creates.
 import { afterAll, beforeAll, describe, it, expect } from "vitest";
 import { writePsd, initializeCanvas } from "ag-psd";
-import { loadPsd } from "../export-psd";
+import { loadPsd, psdBuffer } from "../export-psd";
 import { LayerManager } from "../layers";
 
 function fakeCanvas(width: number, height: number) {
@@ -20,7 +20,12 @@ function fakeCanvas(width: number, height: number) {
     setTransform: () => {},
     resetTransform: () => {},
   };
-  return { width, height, getContext: () => ctx } as unknown as HTMLCanvasElement;
+  return {
+    width,
+    height,
+    toDataURL: () => "data:image/jpeg;base64,AAAA",
+    getContext: () => ctx,
+  } as unknown as HTMLCanvasElement;
 }
 initializeCanvas(fakeCanvas as never);
 
@@ -123,5 +128,53 @@ describe("isPsdBuffer", () => {
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).buffer;
     expect(isPsdBuffer(png)).toBe(false);
     expect(isPsdBuffer(new ArrayBuffer(2))).toBe(false);
+  });
+});
+
+describe("project round trip", () => {
+  it("preserves group, paint and alpha locks independently", () => {
+    const m = manager();
+    m.docWidth = 8;
+    m.docHeight = 6;
+    m.drawTree = () => {};
+    const ink = m.createLayer("Ink");
+    ink.locked = true;
+    const colour = m.createLayer("Colour");
+    colour.alphaLock = true;
+    m.tree = [
+      {
+        type: "group",
+        id: 8000,
+        name: "Page",
+        locked: true,
+        visible: true,
+        opacity: 100,
+        collapsed: false,
+        children: [ink, colour],
+      },
+    ];
+    const buffer = psdBuffer(m, false);
+    const back = manager();
+    let copy = false;
+    loadPsd(buffer, back, 1, undefined, undefined, {
+      checkMemory() {},
+      requireCopy() {
+        copy = true;
+      },
+    });
+    expect(back.tree[0].locked).toBe(true);
+    expect(back.flatLayers().map((l) => [l.locked, l.alphaLock])).toEqual([
+      [true, false],
+      [false, true],
+    ]);
+    expect(copy).toBe(false);
+  });
+
+  it("rejects oversized headers before allocation and leaves the current document intact", () => {
+    const m = manager();
+    const buf = zeroRecordPsd(4, 3);
+    new DataView(buf).setUint32(18, 8193);
+    expect(() => loadPsd(buf, m, 1)).toThrow(/8192/);
+    expect(m.active.name).toBe("Old");
   });
 });

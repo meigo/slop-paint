@@ -194,3 +194,39 @@ describe("offCanvasRects", () => {
     ]);
   });
 });
+
+describe("history retention after switching stacks", () => {
+  it("charges detached additions and drops the most distant redo first", () => {
+    const state = { n: 3 };
+    const h = new History(50, 20);
+    for (let i = 0; i < 3; i++) h.push({ ...counterCmd(state, 1), bytes: 0, redoBytes: 10 });
+    h.undo();
+    h.undo();
+    h.undo();
+    expect(state.n).toBe(0);
+    h.redo();
+    h.redo();
+    expect(state.n).toBe(2);
+    expect(h.canRedo).toBe(false);
+  });
+  it("releases redo-only bytes when branching", () => {
+    const state = { n: 2 };
+    const h = new History(50, 20);
+    h.push({ ...counterCmd(state, 1), bytes: 10 });
+    h.push({ ...counterCmd(state, 1), bytes: 0, redoBytes: 10 });
+    h.undo();
+    h.push({ ...counterCmd(state, 1), bytes: 10 });
+    h.undo();
+    expect(h.canUndo).toBe(true);
+  });
+  it("a deletion costs memory again on redo", () => {
+    const state = { n: 2 };
+    const h = new History(50, 20);
+    h.push({ ...counterCmd(state, 1), bytes: 10, redoBytes: 0 });
+    h.undo();
+    h.redo();
+    h.push({ ...counterCmd(state, 1), bytes: 15 });
+    h.undo();
+    expect(h.canUndo).toBe(false);
+  });
+});

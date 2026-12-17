@@ -62,3 +62,35 @@ export function imageUrlFromClipboard(html: string, uriList: string, plain: stri
   }
   return null;
 }
+
+/** Match the document-resolution pixels sent to the clipboard. The system can
+ * re-encode PNGs, so encoded bytes or dimensions alone cannot identify a copy. */
+export function matchesCopy(
+  bitmap: ImageBitmap,
+  pixels: HTMLCanvasElement,
+  rect: Pick<SelectionRect, "w" | "h">,
+): boolean {
+  const { width: w, height: h } = bitmap;
+  if (w !== Math.max(1, Math.round(rect.w)) || h !== Math.max(1, Math.round(rect.h))) return false;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = Math.min(128, h);
+  try {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.globalCompositeOperation = "copy";
+    for (let y = 0; y < h; y += 128) {
+      const rows = Math.min(128, h - y);
+      ctx.drawImage(pixels, 0, -y, w, h);
+      const a = ctx.getImageData(0, 0, w, rows).data;
+      ctx.drawImage(bitmap, 0, -y);
+      const b = ctx.getImageData(0, 0, w, rows).data;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    canvas.width = 0;
+  }
+}
