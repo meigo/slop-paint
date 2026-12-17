@@ -109,7 +109,7 @@
   } from "./outline";
   import { clampPanelWidth, panelBesideToolOptions } from "./panel-layout";
   import { isTextEntry } from "./lib/text-entry";
-  import { nameFromFile, sanitizeFilename } from "./filename";
+  import { nameFromFile } from "./filename";
   import { Selection, type SelectionRect } from "./selection";
   import { MESH_MIN, meshStepBlock } from "./mesh-size";
   import {
@@ -120,18 +120,11 @@
     referenceLayerName,
     REFERENCE_OPACITY,
   } from "./paste";
+  import { createFileController } from "./document/file-controller";
   import { DocumentSession } from "./document/document-session";
   import { Viewport, rotationDegrees, wheelPx, wheelZoomFactor } from "./viewport";
   import { setupTouchGestures } from "./touch-gestures";
-  import {
-    exportPsd,
-    savePsd,
-    loadPsd,
-    preparePsd,
-    prepareImageDocument,
-    isPsdBuffer,
-    psdBuffer,
-  } from "./export-psd";
+  import { loadPsd, preparePsd, prepareImageDocument, isPsdBuffer, psdBuffer } from "./export-psd";
   import {
     keepLatestAutosave,
     LATEST_KEY,
@@ -163,21 +156,8 @@
     structuralEdit,
   } from "./undo";
   import { touchAllThumbs } from "./lib/thumb-stamp";
-  import {
-    canShareFile,
-    isAppleTouch,
-    isStandalone,
-    saveToFilesAvailable,
-    shareFile,
-  } from "./share";
-  import {
-    fileAccessAvailable,
-    isAbort,
-    pickOpenFile,
-    pickSaveFile,
-    writeFile,
-  } from "./file-access";
-  import { downloadBlob } from "./download";
+  import { isAppleTouch, saveToFilesAvailable } from "./share";
+  import { fileAccessAvailable, pickOpenFile } from "./file-access";
   import ShareReadyDialog from "./lib/ShareReadyDialog.svelte";
   import RestoreDialog from "./lib/RestoreDialog.svelte";
   import { untrack } from "svelte";
@@ -1079,165 +1059,18 @@
     }
   }
 
-  function saveImage() {
-    if (!layers) return;
-    const tmp = withPendingResolved(() => composeImage());
-    const name = `${sanitizeFilename(app.projectName)}.png`;
-    if (saveToFilesAvailable()) {
-      // iPad: to the share sheet (Save to Files), as the PSD export — a download lands in
-      // Downloads in the browser, and does nothing at all in the Home Screen app.
-      tmp.toBlob((b) => {
-        if (b) void sendToFiles(new File([b], name, { type: "image/png" }));
-        else flashStatus("Couldn't export the PNG", 10000);
-      }, "image/png");
-      return;
-    }
-    const link = document.createElement("a");
-    link.download = name;
-    link.href = tmp.toDataURL("image/png");
-    link.click();
-  }
-
-  /** The document flattened at document size, as the screen composites it. */
-  function composeImage(): HTMLCanvasElement {
-    const w = app.docWidth;
-    const h = app.docHeight;
-    const tmp = document.createElement("canvas");
-    tmp.width = w;
-    tmp.height = h;
-    // The screen's own compositing (group visibility and opacity, blend modes), at document size.
-    layers.drawTree(tmp.getContext("2d")!, w, h);
-    return tmp;
-  }
-
-  function doExportPsd() {
-    if (!layers) return;
-    // "-export": the trimmed Spine PSD must not overwrite the project saved under the same name.
-    const name = `${sanitizeFilename(app.projectName)}-export.psd`;
-    if (saveToFilesAvailable()) {
-      const buffer = withPendingResolved(() => psdBuffer(layers, true));
-      void sendToFiles(new File([buffer], name, { type: "application/octet-stream" }));
-      return;
-    }
-    withPendingResolved(() => exportPsd(layers, name));
-  }
-
-  // --- Save / Save as ---
-  // Where the browser lets a page write to a file the user picks (Chrome and Edge on desktop), the
-  // document keeps the file it was saved to or opened from: Save writes back to it, Save as picks
-  // another. Elsewhere (Safari, iPad) Save downloads a copy, as it always did. The link is for the
-  // session only — after a reload the first Save asks again.
   let workspaceBusy = $state(false);
   const session = new DocumentSession((busy) => (workspaceBusy = busy));
   let startupDone: Promise<void> = Promise.resolve();
   let pendingSave: Promise<boolean> = Promise.resolve(true);
 
-  function doSavePsd() {
-    if (!layers) return;
-    // The Home Screen app can't download at all: Save goes to the share sheet there.
-    if (saveToFilesAvailable() && isStandalone()) return void doSaveToFiles();
-    if (!fileAccessAvailable()) {
-      withPendingResolved(() => savePsd(layers, `${sanitizeFilename(app.projectName)}.psd`));
-      return;
-    }
-    if (session.file) void writeDocTo(session.file);
-    else void doSaveAs();
-  }
-
-  /** Ask for a file and save there; the document belongs to that file from now on, and takes its
-   *  name. Without file access (Safari, iPad) it's a plain Save, a download. */
-  async function doSaveAs() {
-    if (!layers) return;
-    if (!fileAccessAvailable()) return doSavePsd();
-    const sameDocument = session.track();
-    let handle: FileSystemFileHandle | null;
-    try {
-      handle = await pickSaveFile(
-        `${sanitizeFilename(app.projectName)}${session.protectedSource ? "-copy" : ""}.psd`,
-      );
-      if (
-        handle &&
-        session.protectedSource &&
-        (await handle.isSameEntry(session.protectedSource))
-      ) {
-        flashStatus(
-          "Choose another file to preserve the original PSD’s unsupported features.",
-          10000,
-        );
-        return;
-      }
-    } catch (e) {
-      flashStatus(`Couldn't save — ${e instanceof Error ? e.message : String(e)}`, 10000);
-      return;
-    }
-    if (!handle || !(await writeDocTo(handle, sameDocument))) return;
-    if (!sameDocument()) return; // replaced during the write: that file isn't this document's
-    session.savedAs(handle);
-    app.projectName = nameFromFile(handle.name);
-  }
-
-  /** Write the project over `handle`; whether it was written (a dismissed prompt says nothing).
-   *  `doc` is the document the save was asked for: replaced meanwhile, nothing is written. */
-  async function writeDocTo(
-    handle: FileSystemFileHandle,
-    sameDocument = session.track(),
-  ): Promise<boolean> {
-    if (!layers) return false;
-    try {
-      await writeFile(handle, () => {
-        if (!sameDocument()) throw new Error("another document was opened meanwhile");
-        return withPendingResolved(() => psdBuffer(layers, false));
-      });
-      flashStatus(`Saved ${handle.name}`);
-      return true;
-    } catch (e) {
-      if (!isAbort(e)) {
-        console.error(`saving "${handle.name}" failed`, e);
-        flashStatus(
-          `Couldn't save ${handle.name} — ${e instanceof Error ? e.message : String(e)}`,
-          10000,
-        );
-      }
-      return false;
-    }
-  }
-
-  // --- Save to Files (iPad/iPhone) ---
-  // A web page can only put a file where the user chooses via the share sheet: Safari has no save
-  // picker, and a download always lands in Downloads as a new copy.
   let shareFileReady = $state<File | null>(null);
-
-  async function doSaveToFiles() {
-    if (!layers) return;
-    const name = `${sanitizeFilename(app.projectName)}.psd`;
-    const file = new File([withPendingResolved(() => psdBuffer(layers, false))], name, {
-      type: "application/octet-stream",
-    });
-    await sendToFiles(file);
-  }
-
-  /** Hand a finished file to the share sheet (iPad/iPhone: Save to Files). Used by Save to Files
-   *  and, there, by both exports and the Home Screen app's Save. */
-  async function sendToFiles(file: File) {
-    if (!canShareFile(file)) {
-      // This browser won't share the file type: fall back to a download.
-      downloadBlob(file, file.name);
-      flashStatus(`Downloaded ${file.name}`);
-      return;
-    }
-    // Try to ride the tap that started this. Building the PSD can outlast Safari's idea of a
-    // "recent" tap, and then the sheet is refused — the dialog gives it a fresh one.
-    const r = await shareFile(file);
-    if (r.outcome === "shared") {
-      flashStatus(`Sent ${file.name} to the share sheet`);
-      return;
-    }
-    if (r.outcome === "dismissed") {
-      flashStatus("Not saved — the share sheet was closed");
-      return;
-    }
-    shareFileReady = file;
-  }
+  const { saveImage, doExportPsd, doSavePsd, doSaveAs, doSaveToFiles } = createFileController(
+    session,
+    () => layers,
+    withPendingResolved,
+    (file) => (shareFileReady = file),
+  );
 
   async function newDocument(width: number, height: number, name: string) {
     if (!layers || session.replacing) return;
