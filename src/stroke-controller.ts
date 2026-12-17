@@ -1,3 +1,4 @@
+import { noteAction } from "./diagnostics";
 import { interpolationSpacing, type InputPoint } from "./input";
 import { drawStroke, widthRange, type BrushSettings } from "./brush";
 import { deviceRect, pointsBox, strokePad, unionBox, type Box, type PxRect } from "./dirty-rect";
@@ -518,6 +519,7 @@ export function createStrokeController(ui: StrokeUI) {
       strokeArea = null;
       layers.setLiveLayer(layer.id);
       strokeBackup = new StrokeBackup(layer);
+      noteAction("stroke");
       resetStampState();
       resetBlendState();
     }

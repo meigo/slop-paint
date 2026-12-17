@@ -25,5 +25,5 @@
     /* Editor/tsserver only: lets .ts files see .svelte imports and references. tsc ignores it. */
     "plugins": [{ "name": "typescript-svelte-plugin" }]
   },
-  "include": ["src", "src/**/*.svelte"]
+  "include": ["src", "src/**/*.svelte", "worker"]
 }

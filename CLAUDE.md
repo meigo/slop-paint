@@ -26,6 +26,7 @@ matching section there before changing an area, and put new history there, not h
 
 - `npm run dev` / `npm run dev:lan` (LAN, for iPad testing)
 - `npm run build` — svelte-check + tsc + vite build
+- Optional diagnostics use `npm run deploy:diagnostics` and an ignored local configuration. See `docs/DIAGNOSTICS.md`. The standard build omits reporting and its setting.
 - `npm run deploy` — build, then `wrangler deploy` to the Cloudflare Worker `slop-paint` (assets-only; `public/_headers` caches only `/assets/*`). Manual, not on push. `preview_urls: false`
 - `npm run test` / `npm run test:watch`
 - `npm run test:ipad` — Playwright WebKit smoke check at iPad Pro 11 landscape with touch, fresh profile, own dev server on a free port (`-- <url>` to check a deployed site). ~35 independent checks, ~1.5 min; results read from the on-screen canvas's pixels, not undo titles. Screenshots in `test-results/ipad/` (`-FAIL` on failure); exit 1 on failure. First run: `npx playwright install webkit`. Pen strokes and multi-finger gestures are dispatched pointer events (`[sim]`); WebKit refuses `setPointerCapture` for them (ignored). NOT covered: the real Pencil, how gestures feel, the real share sheet, system clipboard, keyboard, iPadOS memory limits. No Xcode, so no real-device/Simulator route. Full list of what it walks: `docs/NOTES.md`

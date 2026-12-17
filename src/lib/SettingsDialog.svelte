@@ -1,5 +1,7 @@
 <script lang="ts">
   // App preferences (saved with the other settings, not in the document). A home for more to come.
+  import { available, consent, setConsent, type Consent } from "../diagnostics";
+  let diagnostics = $state<Consent>("off");
   import { Plus, Trash2 } from "@lucide/svelte";
   import { app } from "../appState.svelte.js";
   import { FONT_FILE_ACCEPT } from "../text-fonts";
@@ -29,6 +31,9 @@
     onRemoveFont: (key: string) => void;
   } = $props();
 
+  $effect(() => {
+    if (open) diagnostics = consent();
+  });
   let fontInputEl = $state<HTMLInputElement>();
 
   function onWindowKey(e: KeyboardEvent) {
@@ -54,7 +59,9 @@
       if (e.target === e.currentTarget) onClose();
     }}
   >
-    <div class="flex w-80 flex-col gap-4 rounded-lg border border-border bg-surface p-5 shadow-xl">
+    <div
+      class="flex max-h-[90dvh] w-80 flex-col gap-4 overflow-y-auto rounded-lg border border-border bg-surface p-5 shadow-xl"
+    >
       <h2 class="text-sm font-semibold text-text">Settings</h2>
 
       <label
@@ -132,6 +139,28 @@
         </span>
       </label>
 
+      {#if available}
+        <label class="flex flex-col gap-1.5 text-xs text-text-secondary">
+          <span class="text-text">Share diagnostics</span>
+          <select
+            class="rounded border border-border bg-surface p-1.5 text-text"
+            value={diagnostics}
+            onchange={(e) => {
+              diagnostics = e.currentTarget.value as Consent;
+              setConsent(diagnostics);
+            }}
+          >
+            <option value="off">Off</option>
+            <option value="errors">Errors only</option>
+            <option value="performance">Errors and slow redraws</option>
+          </select>
+          <span
+            >Send error types, code locations, app and browser versions, device OS, canvas size,
+            layer count, brush and recent actions to this site’s operator. Slow redraws include
+            timing ranges. No artwork, names or text. Reports expire after 30 days.</span
+          >
+        </label>
+      {/if}
       <!-- The font library is per device, like the other settings here, not part of a document. -->
       <div class="flex flex-col gap-1.5 text-xs text-text-secondary">
         <span class="text-text">Fonts on this device</span>

@@ -1,3 +1,4 @@
+import { report } from "../diagnostics";
 import { app, clearSticky, flashStatus } from "../appState.svelte.js";
 import { psdBuffer } from "../export-psd";
 import type { LayerManager } from "../layers";
@@ -143,6 +144,7 @@ export function createAutosaveController(session: DocumentSession, ui: AutosaveU
     } catch (e) {
       // Said, as a failed write is (below): it went only to the console, which an iPad hasn't got.
       autosaveDirty = true;
+      report("autosave-encode", e);
       console.error("autosave encode failed", e);
       autosaveFailing(e);
       return Promise.resolve(false);
@@ -164,6 +166,7 @@ export function createAutosaveController(session: DocumentSession, ui: AutosaveU
         // Keep it dirty so the next change or the hide-flush retries, and SAY so: a silent
         // failure (iPad quota, a stale tab after a deploy) lets hours of work look saved.
         autosaveDirty = true;
+        report("autosave-write", e);
         console.error("autosave failed", e);
         autosaveFailing(e);
         return false;
@@ -208,6 +211,7 @@ export function createAutosaveController(session: DocumentSession, ui: AutosaveU
       } else markSaved();
       return true;
     } catch (e) {
+      report("autosave-restore", e);
       console.error("autosave restore failed", e);
       flashStatus(
         `Couldn't load your autosaved work (${e instanceof Error ? e.message : String(e)}). Autosave is off so the saved copy isn't overwritten — reload to retry, or use File ▸ Open.`,
@@ -301,6 +305,7 @@ export function createAutosaveController(session: DocumentSession, ui: AutosaveU
   }
 
   function haltForBlankLayers() {
+    report("blank-layers");
     autosaveHalted = true;
     haltCount++;
     clearTimeout(autosaveTimer);

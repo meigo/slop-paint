@@ -1,0 +1,27 @@
+{
+  // Static assets are served first. Only the diagnostic endpoint and unmatched paths run the Worker.
+  "main": "worker/index.ts",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "slop-paint-diagnostics",
+      "database_id": "YOUR_D1_DATABASE_ID",
+    },
+  ],
+  "ratelimits": [
+    { "name": "REPORT_LIMIT", "namespace_id": "731042", "simple": { "limit": 60, "period": 60 } },
+  ],
+  "triggers": { "crons": ["10 3 * * *"] },
+  // `name` is the Worker first created from the Cloudflare dashboard, so a deploy replaces it in
+  // place and keeps its URL. `not_found_handling` is omitted: there is no client-side router
+  // (everything lives at "/"), so the default 404 behaviour is correct.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "slop-paint",
+  "compatibility_date": "2026-09-25",
+  // No preview URLs (<alias>-slop-paint…, <version>-slop-paint…): the debug uploads of 2026-09-26
+  // served stale builds there. Set true again to try a `wrangler versions upload --preview-alias`.
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+  },
+}

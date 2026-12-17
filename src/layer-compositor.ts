@@ -1,3 +1,4 @@
+import { report, performanceEnabled } from "./diagnostics";
 import { deviceRect, unionBox, type Box, type PxRect } from "./dirty-rect";
 import type { FloatPreview, Layer, LayerManager, LayerNode } from "./layers";
 import { canvasBacked } from "./canvas-backed";
@@ -238,6 +239,7 @@ export class LayerCompositor {
     const rect = box ? deviceRect(box, dpr, docPxW, docPxH) : null;
     if (box && !rect) return; // all of it off the page
     const float = this.scene.floatPreview?.() ?? null;
+    const start = performanceEnabled() ? performance.now() : null;
     if (!float) this.releaseFloatScratch();
     ctx.save();
     try {
@@ -251,6 +253,7 @@ export class LayerCompositor {
         ctx.clearRect(0, 0, docPxW, docPxH);
       }
       this.drawTree(ctx, docPxW, docPxH, float, this.scene.moveOffset, rect);
+      if (start !== null) report("slow-redraw", undefined, performance.now() - start);
     } finally {
       ctx.restore();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

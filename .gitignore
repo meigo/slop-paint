@@ -28,3 +28,6 @@ temp
 
 # npm run test:ipad screenshots
 test-results/
+
+# Optional, deployment-specific error reporting backend
+wrangler.diagnostics.local.jsonc

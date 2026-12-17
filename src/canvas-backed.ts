@@ -1,7 +1,14 @@
+import { report } from "./diagnostics";
+
 /** Whether `c` got its memory: an iPad refuses a canvas over its limit WITHOUT an error, and it
  *  then draws nothing (see `unbackedLayerCount`). A pixel at the far corner is written and read
  *  back, then cleared. */
 export function canvasBacked(c: HTMLCanvasElement): boolean {
+  const ok = probe(c);
+  if (!ok) report("canvas-memory");
+  return ok;
+}
+function probe(c: HTMLCanvasElement) {
   const ctx = c.getContext("2d");
   if (!ctx) return false;
   try {

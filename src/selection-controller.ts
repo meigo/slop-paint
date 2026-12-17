@@ -1,3 +1,4 @@
+import { noteAction } from "./diagnostics";
 import { app, bumpPixelVersion, flashStatus } from "./appState.svelte.js";
 import type { PxRect } from "./dirty-rect";
 import { isWithin, type Layer, type LayerManager } from "./layers";
@@ -107,6 +108,7 @@ export function createSelectionController(ui: SelectionUI) {
     if (!selectLayerContent()) return;
     if (selection.state === "selected" && !lift()) return;
     if (selection.state === "transforming") {
+      noteAction("warp");
       selection.beginWarp(rows, cols);
     } else if (selection.state === "warping") {
       // W / M / Distort / Mesh while warping: finer carries the bends over, coarser would average
@@ -301,6 +303,7 @@ export function createSelectionController(ui: SelectionUI) {
     if (selection.active) selection.cancel(); // a plain marquee
     pending = { layer: layers.active, before: layers.getSnapshot() };
     selection.pasteFloat(pixels, rect);
+    noteAction("paste");
     return true;
   }
 

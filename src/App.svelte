@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { configureDiagnostics, noteAction } from "./diagnostics";
   import Toolbar from "./lib/Toolbar.svelte";
   import { stepSize } from "./brush-size";
   import LayerPanel from "./lib/LayerPanel.svelte";
@@ -165,6 +166,14 @@
   let viewport = $state.raw() as Viewport;
   let layers = $state.raw() as LayerManager;
   let selection = $state.raw() as Selection;
+  configureDiagnostics(() => ({
+    width: app.docWidth,
+    height: app.docHeight,
+    layers: layers?.flatLayers().length ?? 0,
+    tool: app.currentTool,
+    brush: app.brushType,
+  }));
+  $effect(() => noteAction(app.currentTool));
 
   // --- Expose layers for child components ---
   let layersReady = $state(false);
@@ -606,6 +615,7 @@
 
   // --- Undo / Redo ---
   function undo() {
+    noteAction("undo");
     if (!layers) return;
     // Not under an open gesture: a stroke's pre-stroke copy still holds the step, so the release
     // would put the undone pixels back and lose the step for good (a two-finger tap while the Pencil
@@ -625,6 +635,7 @@
   }
 
   function redo() {
+    noteAction("redo");
     if (!layers) return;
     if (strokes.active) return;
     if (outlineActive()) {

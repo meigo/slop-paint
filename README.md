@@ -10,6 +10,18 @@ use Share → Add to Home Screen for a full-screen app.
 
 Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, tested with Vitest and Playwright WebKit.
 
+## Optional diagnostics
+
+The default build and static deployment run without a reporting backend. Hosts can choose the
+[diagnostics build](docs/DIAGNOSTICS.md). On those sites, **Edit → Settings → Share diagnostics**
+starts **Off**. You can enable error reports alone or include slow redraws. Switch back to Off to
+stop future reports on that browser.
+
+Reports go to the site operator and include error categories, numeric code locations, app build,
+browser and OS family and major version, canvas dimensions, layer count, brush and recent actions.
+The app excludes artwork, filenames, typed text, clipboard contents and raw error messages.
+The supplied backend groups reports and runs a daily 30-day cleanup.
+
 ## Features
 
 **Brushes**

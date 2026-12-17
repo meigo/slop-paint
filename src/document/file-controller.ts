@@ -1,3 +1,4 @@
+import { noteAction } from "../diagnostics";
 import { app, flashStatus } from "../appState.svelte.js";
 import { downloadBlob } from "../download";
 import { exportPsd, savePsd, psdBuffer } from "../export-psd";
@@ -66,6 +67,7 @@ export function createFileController(
   // another. Elsewhere (Safari, iPad) Save downloads a copy, as it always did. The link is for the
   // session only — after a reload the first Save asks again.
   function doSavePsd() {
+    noteAction("save");
     const layers = getLayers();
     if (!layers) return;
     // The Home Screen app can't download at all: Save goes to the share sheet there.

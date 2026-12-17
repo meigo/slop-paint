@@ -1,3 +1,4 @@
+import { noteAction } from "../diagnostics";
 import { app, flashStatus } from "../appState.svelte.js";
 import { loadPsd, preparePsd, prepareImageDocument, isPsdBuffer } from "../export-psd";
 import { fileAccessAvailable, pickOpenFile } from "../file-access";
@@ -53,6 +54,7 @@ export function createDocumentController(
     protect = false,
   ) {
     session.replace(handle, protect);
+    noteAction("replace");
     ui.resetSelection();
     layers.docWidth = width;
     layers.docHeight = height;
