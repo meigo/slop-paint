@@ -7,33 +7,14 @@
   import SettingsDialog from "./lib/SettingsDialog.svelte";
   import ResizeDocDialog from "./lib/ResizeDocDialog.svelte";
   import { interpolationSpacing, setupInput, type InputPoint } from "./input";
-  import { clampPress, drawStroke, widthRange, type BrushSettings } from "./brush";
-  import { deviceRect, pointsBox, strokePad, unionBox, type Box, type PxRect } from "./dirty-rect";
-  import { pathSmoothRadius, REST_PX, STAMP_MIN_ROPE_PX, STILL_PX } from "./stroke-smoothing";
-  import { settledIndex } from "./stroke-freeze";
-  import type { PressureCurve } from "./pressure-curve";
+  import { clampPress } from "./brush";
+  import { unionBox, type Box, type PxRect } from "./dirty-rect";
+  import { createStrokeController, type OtherTool } from "./stroke-controller";
   import { dragBlock } from "./lib/layer-drop";
-  import { drawInkStroke } from "./ink-brush";
-  import { drawDryStroke, rng } from "./dry-brush";
-  import { drawWatercolorStroke } from "./watercolor-brush";
-  import { drawCalligraphyStroke, nibSemiAxes } from "./calligraphy-brush";
-  import { drawStampStrokeIncremental, resetStampState, rewindStamps } from "./stamp-brush";
-  import {
-    HOLD_PX,
-    LOCK_PX,
-    isStraight,
-    linePoints,
-    pressureProfile,
-    snapEnd,
-    withoutRest,
-  } from "./straight-line";
-  import { strokeSeed } from "./wobble";
-  import type { BrushType } from "./brush-textures";
-  import { drawBlendStrokeIncremental, resetBlendState } from "./blend-brush";
+  import { nibSemiAxes } from "./calligraphy-brush";
   import {
     LayerManager,
     adjacentRow,
-    canvasBacked,
     layersToMove,
     topSelection,
     type Layer,
@@ -126,10 +107,8 @@
     pushPixelEdit,
     pushRefEdit,
     pushRegionsEdit,
-    pushStrokeEdit,
     setOnHistoryApplied,
     shiftLoss,
-    StrokeBackup,
     structuralEdit,
   } from "./undo";
   import { touchAllThumbs } from "./lib/thumb-stamp";
@@ -141,7 +120,6 @@
   import {
     app,
     pressureCurves,
-    activePressureCurve,
     isStrokeTool,
     bumpLayerVersion as bumpRows,
     bumpPixelVersion,
@@ -234,172 +212,32 @@
     });
   }
 
-  // --- Drawing state ---
-  /** The open stroke's "before" pixels, tile by tile as it reaches them (see `StrokeBackup`). */
-  let strokeBackup: StrokeBackup | null = null;
-  // Fast canvas backup for smooth brush (GPU-accelerated drawImage vs slow putImageData)
-  let preStrokeCanvas: HTMLCanvasElement | null = null;
-  /** The copy is let go this long after a full-redraw stroke ends (2026-11-13): a layer-sized
-   *  canvas outside the layer-memory figure, it was kept for the session. Not at the stroke's end:
-   *  the next stroke of a run would allocate it again at its press (not measured; the idle wait
-   *  costs nothing while drawing). */
-  const PRE_STROKE_IDLE_MS = 5000;
-  let preStrokeIdle: ReturnType<typeof setTimeout> | undefined;
-  function releasePreStroke() {
-    clearTimeout(preStrokeIdle);
-    if (preStrokeCanvas) preStrokeCanvas.width = 0; // WebKit holds its pixels until collected
-    preStrokeCanvas = null;
-  }
-  // Batched smooth brush rendering — only redraw once per frame, from the LATEST points.
-  // Null once the stroke ends, so a frame still pending at pen-up can't redraw the unfinished stroke.
-  let smoothPendingPoints: InputPoint[] | null = null;
-  /** What a brush/eraser stroke draws with, fixed at its press. */
-  type StrokeSetup = {
-    /** The layer it started on. The stroke stays on it to the end: the active layer can change
-     *  under an open stroke (↑/↓, a finger on the layer panel), and re-reading it drew the first
-     *  layer's pre-stroke copy over the new one, with the wrong undo `before`. */
-    layer: Layer;
-    /** The brush type and settings, so a finger on the brush-type menu, a size preset, the swatch
-     *  or [ / ] can't change the stroke under way: a stamp tip turned Smooth restored another
-     *  stroke's pre-stroke copy, and Watercolour re-drew only near the pen (a seam). */
-    kind: BrushKind;
-    settings: BrushSettings;
-    sizeRange: number;
-  };
-  /**
-   * The canvas gesture of the press in progress (one pen or mouse contact), decided at the PRESS —
-   * which tool it belongs to and, for a stroke, its setup — and null between presses. Every later
-   * event of the press goes to it, whatever the tool, the active layer or a reference's handles are
-   * by then: re-reading them mid-press sent the rest of a refused press, a Select or Move drag or a
-   * reference drag to the brush without its pre-stroke copy, which wiped the layer with no undo step
-   * (2026-10-17 review). `endGesture` finishes it early (a tool switch); the rest of the press is
-   * then ignored. "none": a refused press, or Outline's (it only starts a preview).
-   */
-  type Gesture = {
-    kind: "brush" | "fill" | "select" | "move" | "ref" | "eyedropper" | "none";
-    points: InputPoint[];
-    curve: PressureCurve;
-    stroke: StrokeSetup | null;
-    /** `curvedFrom`'s points through `curve`, so far (`curvedPoints`). */
-    curved: InputPoint[];
-    curvedFrom: InputPoint[] | null;
-    line: LineState | null;
-  };
-  /** A stroke drawn as a straight line (see `straight-line.ts`), from its first point to the pen. */
-  type LineState = {
-    /** The pressure spread along it; null: whatever the press has had so far (Shift + drag). */
-    profile: number[] | null;
-    /** Where the stroke was held: the end stays there until the pen leaves it. Null once it has. */
-    heldAt: { x: number; y: number } | null;
-    /** The pixels from before the freehand stroke the line replaces (its own undo step). */
-    under?: StrokeBackup;
-  };
-  let gesture: Gesture | null = null;
-
-  /** Null when the copy didn't get its memory (an iPad refuses a canvas over its limit without
-   *  an error, `canvasBacked`): the stroke must not start — each frame restores the stroke's box
-   *  from the copy, and an empty one erased the art under it. Checked when the canvas is made. */
-  function saveLayerToCanvas(layer: {
-    canvas: HTMLCanvasElement;
-    ctx: CanvasRenderingContext2D;
-  }): HTMLCanvasElement | null {
-    clearTimeout(preStrokeIdle);
-    if (
-      !preStrokeCanvas ||
-      preStrokeCanvas.width !== layer.canvas.width ||
-      preStrokeCanvas.height !== layer.canvas.height
-    ) {
-      releasePreStroke();
-      const made = document.createElement("canvas");
-      made.width = layer.canvas.width;
-      made.height = layer.canvas.height;
-      if (!canvasBacked(made)) {
-        made.width = 0;
-        return null;
-      }
-      preStrokeCanvas = made;
-    }
-    const ctx = preStrokeCanvas.getContext("2d")!;
-    ctx.clearRect(0, 0, preStrokeCanvas.width, preStrokeCanvas.height);
-    ctx.drawImage(layer.canvas, 0, 0);
-    return preStrokeCanvas;
-  }
-
-  /**
-   * Freezing a long stroke (2026-10-01). Ink and Calligraphy redraw the whole stroke every frame
-   * (a piecewise draw would composite edge pixels many times and harden them), so a frame cost
-   * more the longer the stroke: at ~20 s of Pencil (4800 points) 14–16 ms on a Mac, laggy on
-   * iPad. For an OPAQUE stroke the settled part — far enough behind the pen that new points can no
-   * longer change it — is now baked into `preStrokeCanvas` every `FREEZE_STEP` points, so each
-   * frame's restore brings it back and only the rest is redrawn. The engines draw a RANGE of the
-   * stroke from geometry worked out over the whole of it, so the baked part is the same pixels;
-   * each draw starts `FREEZE_OVERLAP` points early, so the cut lies inside paint and can't show as
-   * a seam (opaque paint drawn twice looks the same). Translucent strokes keep the full redraw:
-   * drawn twice, the overlap would darken.
-   */
-  let frozenTo = 0;
-  const FREEZE_STEP = 300;
-  const FREEZE_OVERLAP = 8;
-
-  /** Put the pre-stroke copy back — the whole layer, or only `rect` (canvas px): a frame's redraw
-   *  touches only the stroke's box, and copying the whole layer back every frame is what made a
-   *  large document slow to draw on (2026-11-04). */
-  function restoreLayerFromCanvas(
-    layer: { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D },
-    rect: PxRect | null = null,
-  ) {
-    if (!preStrokeCanvas) return;
-    layer.ctx.save();
-    layer.ctx.resetTransform();
-    if (rect) {
-      const { x, y, w, h } = rect;
-      layer.ctx.clearRect(x, y, w, h);
-      layer.ctx.drawImage(preStrokeCanvas, x, y, w, h, x, y, w, h);
-    } else {
-      layer.ctx.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
-      layer.ctx.drawImage(preStrokeCanvas, 0, 0);
-    }
-    layer.ctx.restore();
-  }
-
-  /** The points' part of the layer at the last frame of a full-redraw stroke (document units; see
-   *  `redrawFrame`); null between strokes. */
-  let strokeBox: Box | null = null;
-  /** How many points the stamp/Blend stroke had at its last draw: the next draw's screen box
-   *  starts one before (a stamp can land anywhere along the segment from there). */
-  let stampDrawnTo = 0;
-  /** The parts of the layer (canvas px) a straight line of stamps covered at its last draw. */
-  let lineRects: PxRect[] = [];
-  /** Everything the open stroke has touched (document units): the undo step compares only there. */
-  let strokeArea: Box | null = null;
-
-  /** The screen at a stroke's end: only the stroke's area (a whole redraw copied the whole changed
-   *  layer, 40–70 ms on a 4000×6000 document in WebKit) — unless other tinted layers were drawn
-   *  from the stroke's cache, when the whole screen is redrawn with fresh tints (a change to one
-   *  of them mid-stroke shows now, as `setLiveLayer` promises). */
-  function endStrokeComposite() {
-    if (!layers) return;
-    if (layers.tintsCached || !strokeArea) {
-      layers.setLiveLayer(null);
-      layers.composite();
-    } else {
-      layers.composite(strokeArea); // a part: each layer's part is read, tinted or not
-      layers.setLiveLayer(null);
-    }
-  }
-
-  /** `strokeArea` in the layer's canvas px, for the thumbnail's redraw. */
-  function strokeAreaPx(layer: Layer): PxRect | null {
-    if (!strokeArea || !layers) return null;
-    const { width: w, height: h } = layer.canvas;
-    return deviceRect(strokeArea, w / layers.docWidth, w, h) ?? { x: 0, y: 0, w: 0, h: 0 };
-  }
+  const strokes = createStrokeController({
+    get layers() {
+      return layers;
+    },
+    get selection() {
+      return selection;
+    },
+    get zoom() {
+      return viewport.zoom;
+    },
+    hasRefHandles: () => !!refTransform,
+    paintBlock: (layer) =>
+      paintBlock(layer) || (layer.ref ? refHandlesBlock(layer) || REF_PAINT_REFUSED : ""),
+    hideBrushCursor,
+    hideSwatch() {
+      eyedropperSwatchEl.style.display = "none";
+    },
+    scheduleComposite,
+    runTool,
+  });
+  const { handleStroke, holdStroke, endGesture } = strokes;
 
   // --- Brush cursor ---
   let brushCursorEl: HTMLDivElement;
   let brushDotEl: HTMLDivElement;
   let brushCursorVisible = false;
-  let isDrawing = false;
 
   /** The brush outline under the pointer, as slop-animator's BrushCursor: the nominal stroke width
    *  (the size slider; light pressure draws thinner and full pressure wider, by Press), drawn as the
@@ -409,7 +247,8 @@
   function updateBrushCursor(screenX: number, screenY: number) {
     if (!brushCursorEl || !brushDotEl || !canvasClipEl || !viewport || !layers) return;
     const isBrushTool = isStrokeTool(app.currentTool);
-    if (!isBrushTool || spaceHeld || viewport.panning || isDrawing) return hideBrushCursor();
+    if (!isBrushTool || spaceHeld || viewport.panning || strokes.isDrawing)
+      return hideBrushCursor();
     const layer = layers.active;
     if (refTransform) {
       hideBrushCursor(); // a drag moves the reference: handleCursorMove shows the handle cursors
@@ -799,7 +638,7 @@
     // Not under an open gesture: a stroke's pre-stroke copy still holds the step, so the release
     // would put the undone pixels back and lose the step for good (a two-finger tap while the Pencil
     // draws); a Move drag's release would write its press-time placement over the undo.
-    if (gesture) return;
+    if (strokes.active) return;
     // A live Outline preview looks like an edit already made, and undo is the artist taking it
     // back. Cancel it and stop there, or the undo would also take back the edit before it.
     if (outlineActive()) {
@@ -815,7 +654,7 @@
 
   function redo() {
     if (!layers) return;
-    if (gesture) return;
+    if (strokes.active) return;
     if (outlineActive()) {
       cancelOutline();
       return;
@@ -845,7 +684,7 @@
     canPaste,
     scheduleComposite,
     bumpLayerVersion,
-    selecting: () => gesture?.kind === "select",
+    selecting: () => strokes.kind === "select",
     selectTool: () => setTool("select"),
     hasRefHandles: () => !!refTransform,
     clearOutline() {
@@ -913,7 +752,7 @@
   let restoreDialog = $state<RecoveryDialog | null>(null);
   const autosave = createAutosaveController(session, {
     layers: () => layers,
-    gestureActive: () => !!gesture,
+    gestureActive: () => strokes.active,
     endGesture,
     previewOpen: () => !!(textDialog || filterDialog),
     floatingId: transforms.floatingId,
@@ -1215,163 +1054,10 @@
     bumpLayerVersion();
   }
 
-  function handleStroke(rawPoints: InputPoint[], done: boolean) {
-    if (rawPoints.length === 0 || !layers) return;
-    // The pen is down until its release, even when a tool switch already ended its gesture: a palm
-    // landing then is still a resting hand (touch-gestures), not a two-finger undo.
-    isDrawing = !done;
-    if (!done) hideBrushCursor();
-    if (rawPoints.length === 1 && !done) gesture = startGesture(rawPoints);
-    const g = gesture;
-    if (!g) return; // the rest of a press whose gesture was ended early (see endGesture)
-    g.points = rawPoints;
-    // Cleared BEFORE it runs: a release that switches tool (the eyedropper's) ends no gesture twice.
-    if (done) gesture = null;
-    runGesture(g, rawPoints, done);
-  }
-
-  /** The pen rests mid-stroke: a roughly straight stroke is finished as drawn — its own undo step —
-   *  and the rest of the press draws a straight line in its place, its end following the pen. */
-  function holdStroke() {
-    const g = gesture;
-    if (!g?.stroke || g.kind !== "brush" || g.stroke.kind === "blend" || g.line) return;
-    if (!app.holdLine || !layers || !strokeBackup || viewport.zoom <= 0) return;
-    const px = 1 / viewport.zoom;
-    const points = g.points;
-    if (!isStraight(points, px)) return;
-    const { layer, kind, settings, sizeRange } = g.stroke;
-    const profile = pressureProfile(curvedPoints(g, points));
-    const pad = strokePad(widthRange(settings.size, sizeRange).max);
-    const under = strokeBackup;
-    runGesture(g, kind === "ink" ? withoutRest(points, HOLD_PX * px) : points, true);
-    strokeBackup = under.again();
-    under.putBack(null);
-    // The copy is the layer's size already, so it can't be refused; frozen paint goes out of it.
-    if (preStrokeCanvas && isFullRedraw(kind)) saveLayerToCanvas(layer);
-    frozenTo = 0;
-    strokeBox = pointsBox(points, pad); // the line's first frame redraws where the stroke was
-    layers.setLiveLayer(layer.id);
-    const last = points[points.length - 1];
-    g.line = { profile, heldAt: { x: last.x, y: last.y }, under };
-    flashStatus("Straight line — move to aim it; undo brings the stroke back");
-    runGesture(g, points, false);
-  }
-
-  /** The straight line a press draws now, as stroke points. */
-  function lineOf(g: Gesture, line: LineState, rawPoints: InputPoint[]): InputPoint[] {
-    const curved = curvedPoints(g, rawPoints);
-    const pen = rawPoints[rawPoints.length - 1];
-    const held = line.heldAt;
-    if (held && Math.hypot(pen.x - held.x, pen.y - held.y) * viewport.zoom > LOCK_PX)
-      line.heldAt = null;
-    const end = snapEnd(curved[0], line.heldAt ?? pen);
-    const profile = line.profile ?? pressureProfile(curved);
-    return linePoints(curved[0], end, profile, interpolationSpacing(viewport.zoom));
-  }
-
-  /** The brushes that redraw the whole stroke each frame from a pre-stroke copy; the stamp tips and
-   *  Blend draw incrementally. A per-segment redraw would re-composite each overlap and harden the
-   *  antialiased edges (see the engines' own notes). */
-  function isFullRedraw(kind: BrushKind): boolean {
-    return (
-      kind === "smooth" ||
-      kind === "ink" ||
-      kind === "calligraphy" ||
-      kind === "dry" ||
-      kind === "watercolor"
-    );
-  }
-
-  /** Who owns a new press, and a stroke's setup. A refused press is "none" to its release. */
-  function startGesture(rawPoints: InputPoint[]): Gesture {
-    const g: Gesture = {
-      kind: "none",
-      points: rawPoints,
-      curve: activePressureCurve(),
-      stroke: null,
-      curved: [],
-      curvedFrom: null,
-      line: null,
-    };
-    const tool = app.currentTool;
-    if (tool === "eyedropper") g.kind = "eyedropper";
-    else if (tool === "move") g.kind = "move";
-    // A reference with its handles showing: any tool's drag moves/scales it (as slop-animator).
-    else if (refTransform) g.kind = "ref";
-    else if (tool === "select") g.kind = "select";
-    else if (isStrokeTool(tool) || tool === "fill") {
-      const layer = layers.active;
-      // A reference is drawn from its original, so paint on it would be wiped by its next move:
-      // brush, eraser and fill are refused until it is baked.
-      const why =
-        paintBlock(layer) || (layer.ref ? refHandlesBlock(layer) || REF_PAINT_REFUSED : "");
-      if (why) {
-        flashStatus(why);
-        return g;
-      }
-      if (tool === "fill") {
-        g.kind = "fill";
-        return g;
-      }
-      g.kind = "brush";
-      // Mouse input has no pressure: draw at the nominal width instead of the widest.
-      const sizeRange = (rawPoints[0].hasPressure ?? true) ? app.sizeRange : 1;
-      g.stroke = {
-        layer,
-        // The Blend tool always blends, whatever its slot holds; the brush and eraser never do.
-        kind: tool === "blend" ? "blend" : app.brushType === "blend" ? "smooth" : app.brushType,
-        sizeRange,
-        settings: {
-          ...app.brushSettings,
-          alphaLock: layer.alphaLock,
-          // Smooth is a distance on screen, so it averages the same hand wobble at any zoom.
-          pathSmoothRadius: pathSmoothRadius(app.brushSettings.smoothing, viewport.zoom),
-          // A resting pen's jitter is on screen too (`holdRestPressure`).
-          restRadius: viewport.zoom > 0 ? REST_PX / viewport.zoom : 0,
-          // And a pausing one's, for Sharp corners: the same stillness Stream's pause uses.
-          pauseRadius: viewport.zoom > 0 ? STILL_PX / viewport.zoom : undefined,
-        },
-      };
-      if (selection?.shiftHeld && tool !== "blend") g.line = { profile: null, heldAt: null };
-    }
-    return g;
-  }
-
-  /** Finish the open gesture now, as its release would (a stroke is committed, a drag lands where
-   *  it got to); the rest of the press is then ignored. The eyedropper picks nothing. Run by a tool
-   *  switch, and first thing by the selection actions (Delete, Cut, Enter/Esc, Select all, Deselect,
-   *  Free transform, Distort/Mesh, Flip): mid-stroke, Delete's step came before the stroke's while
-   *  the stroke's pre-stroke copy put the deleted pixels back, and W/M lifted the half-drawn stroke
-   *  into a float and drew it again under it (2026-10-17 review). */
-  function endGesture() {
-    const g = gesture;
-    if (!g) return;
-    gesture = null;
-    if (g.kind === "eyedropper") eyedropperSwatchEl.style.display = "none";
-    else runGesture(g, g.points, true);
-  }
-
-  /** `rawPoints` through the gesture's pressure curve. Only the points added since the last event
-   *  are mapped — the input appends to ONE array per press: mapping all of them on every event
-   *  (an object each) made a long stroke quadratic. */
-  function curvedPoints(g: Gesture, rawPoints: InputPoint[]): InputPoint[] {
-    if (g.curvedFrom !== rawPoints || g.curved.length > rawPoints.length) {
-      g.curvedFrom = rawPoints;
-      g.curved = [];
-    }
-    for (let i = g.curved.length; i < rawPoints.length; i++) {
-      const p = rawPoints[i];
-      g.curved.push({ ...p, pressure: g.curve.evaluate(p.pressure) });
-    }
-    return g.curved;
-  }
-
-  function runGesture(g: Gesture, rawPoints: InputPoint[], done: boolean) {
-    const points = g.line ? lineOf(g, g.line, rawPoints) : curvedPoints(g, rawPoints);
-
+  function runTool(kind: OtherTool, points: InputPoint[], press: boolean, done: boolean) {
     // Eyedropper: reads the composite, so it ignores the active layer's lock.
     // Picks on RELEASE — drag to slide the sample point out from under the pen tip.
-    if (g.kind === "eyedropper") {
+    if (kind === "eyedropper") {
       const p = points[points.length - 1];
       const color = sampleColor(p.x, p.y);
       if (!done) {
@@ -1387,12 +1073,12 @@
       return;
     }
 
-    if (g.kind === "move") {
+    if (kind === "move") {
       moveStroke(points, done);
       return;
     }
 
-    if (g.kind === "ref") {
+    if (kind === "ref") {
       refGesture(points, done);
       canvasClipEl.style.cursor = selection.getCursor(
         selection.hitTest(points[points.length - 1].x, points[points.length - 1].y) ?? "move",
@@ -1400,28 +1086,27 @@
       return;
     }
 
-    const press = rawPoints.length === 1 && !done;
-    if (g.kind === "none") {
+    if (kind === "none") {
       // Outline is driven from the toolbar; a canvas press only (re)starts a preview when none is
       // live (entering refused on a locked or empty layer, then the artist switched layers).
       if (press && app.currentTool === "outline" && !outlineActive()) enterOutline();
       return;
     }
 
-    const layer = g.stroke?.layer ?? layers.active;
+    const layer = layers.active;
     const dpr = docDpr();
 
     // Selection tool
-    if (g.kind === "select") {
+    if (kind === "select") {
       const p = points[points.length - 1];
 
-      transforms.pointer(p, points.length === 1 && !done, done);
+      transforms.pointer(p, press, done);
       canvasClipEl.style.cursor = selection.getCursor(selection.hitTest(p.x, p.y));
       return;
     }
 
     // Fill tool
-    if (g.kind === "fill") {
+    if (kind === "fill") {
       if (press) {
         // Say why a tap fills nothing (it used to be silent).
         const sx = Math.floor(points[0].x * dpr);
@@ -1486,239 +1171,6 @@
         bumpPixelVersion(layer.id);
       }
       return;
-    }
-
-    // Brush stroke
-    if (!g.stroke) return;
-    const { kind, sizeRange, settings: strokeSettings } = g.stroke;
-    const fullRedraw = isFullRedraw(kind);
-    function drawFullStroke(
-      ctx: CanvasRenderingContext2D,
-      pts: InputPoint[],
-      finished: boolean,
-      from = 0,
-      to = Infinity,
-    ) {
-      if (kind === "ink") drawInkStroke(ctx, pts, strokeSettings, sizeRange, from, to, finished);
-      else if (kind === "calligraphy") {
-        drawCalligraphyStroke(ctx, pts, strokeSettings, sizeRange, from, to);
-      } else if (kind === "dry") drawDryStroke(ctx, pts, strokeSettings, sizeRange, finished);
-      else if (kind === "watercolor") {
-        drawWatercolorStroke(ctx, pts, strokeSettings, sizeRange, finished);
-      } else drawStroke(ctx, pts, strokeSettings, finished, sizeRange);
-    }
-
-    /** Where this frame's draw starts: the whole stroke, or just past the frozen part. */
-    const unfrozenFrom = () => (frozenTo === 0 ? 0 : frozenTo - FREEZE_OVERLAP);
-
-    const pad = strokePad(widthRange(strokeSettings.size, sizeRange).max);
-
-    /** Restore and redraw this frame's part of the layer, clipped to it (so paint can't land
-     *  outside what was restored and build up frame after frame); returns that part (document
-     *  units) for the screen to redraw, null when it is all off the page. The part is the points
-     *  this frame draws (all of them, or the unfrozen ones) grown by how far paint reaches, joined
-     *  with last frame's — so last frame's paint is put back too (a part just frozen). Outside it
-     *  the layer already holds what a whole redraw would draw: the pre-stroke copy and the
-     *  frozen paint. */
-    function redrawFrame(pts: InputPoint[], finished: boolean): Box | null {
-      const own = pointsBox(pts, pad, unfrozenFrom());
-      const frame = unionBox(strokeBox, own);
-      strokeBox = own;
-      const { width: w, height: h } = layer.canvas;
-      const rect = frame && deviceRect(frame, w / layers.docWidth, w, h);
-      strokeArea = unionBox(strokeArea, frame);
-      if (!rect) return null;
-      strokeBackup?.keep(rect);
-      restoreLayerFromCanvas(layer, rect);
-      layer.ctx.save();
-      const m = layer.ctx.getTransform();
-      layer.ctx.resetTransform();
-      layer.ctx.beginPath();
-      layer.ctx.rect(rect.x, rect.y, rect.w, rect.h);
-      layer.ctx.clip();
-      layer.ctx.setTransform(m);
-      // finally: a brush throwing mid-frame (a refused scratch canvas) left this clip on the
-      // layer's own context, cutting every later edit to it until the canvas was re-sized.
-      try {
-        selection?.applyClip(layer.ctx);
-        drawFullStroke(layer.ctx, pts, finished, unfrozenFrom());
-      } finally {
-        layer.ctx.restore();
-      }
-      return frame;
-    }
-
-    /** Bake the stroke's settled part into the pre-stroke copy, once it has grown by FREEZE_STEP
-     *  points (see `frozenTo`). Settled = at least 2 × the widest nib plus 30 px of path, and 40
-     *  points, behind the pen: Calligraphy's normals reach half a width back, its smoothing 2
-     *  points, Ink's Pool 32 ms. */
-    function freezeSettled(pts: InputPoint[]) {
-      const canFreeze =
-        (kind === "ink" || kind === "calligraphy") &&
-        strokeSettings.opacity >= 100 &&
-        !g.line && // none of a line is settled: its end moves all of it
-        !(import.meta.env.DEV && (window as unknown as { slopNoFreeze?: boolean }).slopNoFreeze);
-      if (!canFreeze || !preStrokeCanvas) return;
-      // Travel, not raw path length: a resting pen's jitter would "travel" the margin standing
-      // still (slop-animator's review, 2026-10-02 — see `settledIndex`).
-      const i = settledIndex(pts, 2 * widthRange(strokeSettings.size, sizeRange).max + 30, 40);
-      if (i - frozenTo < FREEZE_STEP) return;
-      const f = preStrokeCanvas.getContext("2d")!;
-      f.save();
-      try {
-        f.setTransform(layer.ctx.getTransform());
-        selection?.applyClip(f);
-        drawFullStroke(f, pts, false, unfrozenFrom(), i);
-      } finally {
-        f.restore();
-      }
-      frozenTo = i;
-    }
-
-    /** A straight line of stamps, whole: last frame's put back and this one's drawn. Tile by tile
-     *  along the line, not its box — a long diagonal's box is most of the page. Returns the part
-     *  to redraw on screen. */
-    function drawStampLine(pts: InputPoint[]): Box | null {
-      if (!strokeBackup) return null;
-      const { width: w, height: h } = layer.canvas;
-      const rects: PxRect[] = [];
-      for (let i = 0; i < pts.length; i += 8) {
-        const b = pointsBox(pts.slice(i, i + 9), pad);
-        const r = b && deviceRect(b, w / layers.docWidth, w, h);
-        if (r) rects.push(r);
-      }
-      strokeBackup.putBack(lineRects, g.line?.under);
-      for (const r of rects) strokeBackup.keep(r);
-      lineRects = rects;
-      const own = pointsBox(pts, pad);
-      const frame = unionBox(strokeBox, own);
-      strokeBox = own;
-      strokeArea = unionBox(strokeArea, frame);
-      rewindStamps();
-      layer.ctx.save();
-      try {
-        selection?.applyClip(layer.ctx);
-        drawStampStrokeIncremental(
-          layer.ctx,
-          pts,
-          { ...strokeSettings, brushType: kind as BrushType },
-          sizeRange,
-          undefined,
-          rng(strokeSeed(pts[0])),
-        );
-      } finally {
-        layer.ctx.restore();
-      }
-      return frame;
-    }
-
-    if (press) {
-      lineRects = [];
-      if (fullRedraw && !saveLayerToCanvas(layer)) {
-        g.kind = "none"; // the rest of the press is ignored
-        g.stroke = null;
-        flashStatus(
-          "Not enough memory for this brush on a document this size — Pencil, Charcoal and Airbrush need less",
-        );
-        return;
-      }
-      frozenTo = 0;
-      strokeBox = null;
-      stampDrawnTo = 0;
-      strokeArea = null;
-      layers.setLiveLayer(layer.id);
-      strokeBackup = new StrokeBackup(layer);
-      resetStampState();
-      resetBlendState();
-    }
-
-    if (fullRedraw) {
-      // Batch restore+draw+composite to once per frame — Apple Pencil fires at
-      // 240Hz but screen refreshes at 60-120Hz, so most events are wasted work.
-      if (done) {
-        smoothPendingPoints = null;
-        redrawFrame(points, true);
-        strokeBox = null;
-        preStrokeIdle = setTimeout(releasePreStroke, PRE_STROKE_IDLE_MS);
-        endStrokeComposite();
-        if (strokeBackup) {
-          pushStrokeEdit(layers, strokeBackup);
-          strokeBackup = null;
-        }
-        bumpPixelVersion(layer.id, strokeAreaPx(layer));
-      } else {
-        const alreadyScheduled = smoothPendingPoints !== null;
-        smoothPendingPoints = points;
-        if (alreadyScheduled) return;
-        requestAnimationFrame(() => {
-          const latest = smoothPendingPoints;
-          smoothPendingPoints = null;
-          if (!latest || !layers) return;
-          freezeSettled(latest);
-          const box = redrawFrame(latest, false);
-          if (box) layers.composite(box);
-        });
-      }
-    } else {
-      if (g.line && !done) {
-        // Once a frame, as the full redraw above.
-        const alreadyScheduled = smoothPendingPoints !== null;
-        smoothPendingPoints = points;
-        if (alreadyScheduled) return;
-        requestAnimationFrame(() => {
-          const latest = smoothPendingPoints;
-          smoothPendingPoints = null;
-          if (!latest || !layers) return;
-          const box = drawStampLine(latest);
-          if (box) layers.composite(box);
-        });
-        return;
-      }
-      if (g.line) {
-        smoothPendingPoints = null;
-        drawStampLine(points);
-        strokeBox = null;
-        endStrokeComposite();
-        if (strokeBackup) {
-          pushStrokeEdit(layers, strokeBackup);
-          strokeBackup = null;
-        }
-        bumpPixelVersion(layer.id, strokeAreaPx(layer));
-        return;
-      }
-      // Stamp engine: incremental, only draws new points
-      const drawn = pointsBox(points, pad, stampDrawnTo - 1);
-      const { width: lw, height: lh } = layer.canvas;
-      const drawnPx = drawn && deviceRect(drawn, lw / layers.docWidth, lw, lh);
-      if (drawnPx) strokeBackup?.keep(drawnPx); // before the dabs land there
-      layer.ctx.save();
-      try {
-        selection?.applyClip(layer.ctx);
-        if (kind === "blend") {
-          drawBlendStrokeIncremental(layer.ctx, points, strokeSettings, sizeRange, done);
-        } else {
-          drawStampStrokeIncremental(
-            layer.ctx,
-            points,
-            { ...strokeSettings, brushType: kind as BrushType },
-            sizeRange,
-          );
-        }
-      } finally {
-        layer.ctx.restore(); // as the full redraw above
-      }
-      strokeArea = unionBox(strokeArea, drawn);
-      scheduleComposite(drawn);
-      stampDrawnTo = points.length;
-
-      if (done) {
-        endStrokeComposite();
-        if (strokeBackup) {
-          pushStrokeEdit(layers, strokeBackup);
-          strokeBackup = null;
-        }
-        bumpPixelVersion(layer.id, strokeAreaPx(layer));
-      }
     }
   }
 
@@ -1949,7 +1401,7 @@
 
     // The view stays put under an open press: its next point would map through the new view and
     // the line jump there in a straight chord. (A stroke's settings are fixed at its press.)
-    const viewFree = !gesture;
+    const viewFree = !strokes.active;
     if (viewFree && (e.key === "r" || e.key === "R")) {
       const step = (15 * Math.PI) / 180;
       viewport.rotateAroundCenter(e.shiftKey ? -step : step);
@@ -3180,10 +2632,10 @@
       // A drag on them ends with the handles (another layer picked mid-drag): stored where it got
       // to while they are intact, else put back. Left to run on, the rest of the press went to the
       // brush, and the reference stayed at its fast preview off its stored placement.
-      if (gesture?.kind === "ref") {
+      if (strokes.kind === "ref") {
         if (selection.handlesOnly) endGesture();
         else {
-          gesture = null;
+          strokes.discardReferenceDrag();
           layers.renderRef(refTransform.layer);
           layers.composite();
           touchAllThumbs();
@@ -3412,7 +2864,7 @@
         // Streamline is a brush preference, so it follows the press's gesture, not the tool: on
         // select and lasso, or a reference's handles dragged under Brush, it made handles trail
         // the Pencil and stop short of the lift.
-        streamline: () => (gesture?.kind === "brush" && !gesture.line ? app.streamline / 100 : 0),
+        streamline: strokes.streamline,
         // Sparse input is filled in every 4 px ON SCREEN when zoomed out (4 document px at 100%
         // and above, as before): by document px a stroke on a large page seen whole got ~3× the
         // points.
@@ -3420,13 +2872,7 @@
         onHold: holdStroke,
         // The stamp tips follow the points exactly, so they always get a short string
         // (STAMP_MIN_ROPE_PX): at Stream 0 a thin Pencil line came out stepped on iPad.
-        minRopePx: () => {
-          if (gesture?.line) return 0; // a straight line's end is at the pen
-          const k = gesture?.stroke?.kind;
-          return k === "pencil" || k === "charcoal" || k === "airbrush" || k === "blend"
-            ? STAMP_MIN_ROPE_PX
-            : 0;
-        },
+        minRopePx: strokes.minRopePx,
       },
     );
 
@@ -3452,7 +2898,7 @@
         }
       },
       onViewportChange: () => updateZoomDisplay(),
-      isDrawing: () => isDrawing,
+      isDrawing: () => strokes.isDrawing,
     });
 
     // Wheel zoom (needs passive: false)
@@ -3460,7 +2906,7 @@
     // zooms; a plain wheel — a two-finger trackpad swipe, or a mouse wheel — pans.
     function handleWheel(e: WheelEvent) {
       e.preventDefault();
-      if (gesture) return; // as the view keys: not under an open press
+      if (strokes.active) return; // as the view keys: not under an open press
       if (e.ctrlKey || e.metaKey)
         viewport.zoomAt(e.clientX, e.clientY, wheelZoomFactor(e.deltaY, e.deltaMode));
       else viewport.panBy(-wheelPx(e.deltaX, e.deltaMode), -wheelPx(e.deltaY, e.deltaMode)); // content follows the scroll
@@ -3517,7 +2963,7 @@
     // Brush + selection-handle hover cursor tracking
     function handleCursorMove(e: PointerEvent) {
       if (e.pointerType === "touch") return;
-      if (viewport.panning || isDrawing || spaceHeld) return; // other handlers own the cursor
+      if (viewport.panning || strokes.isDrawing || spaceHeld) return; // other handlers own the cursor
 
       const isBrushTool = isStrokeTool(app.currentTool);
 
@@ -3560,6 +3006,7 @@
 
     return () => {
       cleanupInput();
+      strokes.dispose();
       cleanupTouch();
       canvasClipEl.removeEventListener("pointerdown", blurTextEntry, true);
       canvasClipEl.removeEventListener("wheel", handleWheel);

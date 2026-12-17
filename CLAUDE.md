@@ -78,6 +78,7 @@ user says so. Keep README.md current with every user-visible change.
 ### Canvas Engine (pure TypeScript, no Svelte)
 
 - `input.ts` — pointer handling bound to the whole canvas AREA (strokes clip at the page; a new marquee is clamped to the page, a float move isn't). Pen/mouse vs touch. Only the pointer that started a stroke extends/ends it. `pointercancel` and `lostpointercapture` end a stroke at its LAST point (they carry no position). The lift reuses the last move's pressure (pen `pointerup` reports 0)
+- `stroke-controller.ts` owns the press, brush settings, redraws, straight lines and stroke undo. Release cancels the queued preview before drawing the final stroke so a later press cannot reuse the previous layer or brush. App handles non-brush tools through `runTool`.
 - `stroke-smoothing.ts` — Stream's rope and Smooth's path averaging; `holdRestPressure`
 - `brush.ts` — `widthRange` (size = nominal; Press thins to size ÷ Press / widens to size × Press), Smooth via perfect-freehand (`size` is a radius basis: pass `maxSize / 2`; `decimationSmoothing` caps spacing). Taper: each end over `TAPER_WIDTHS` × widest width; at the lift (`taperFor`) at most half the length, and a stroke shorter than its width is a dot. The drawn start never changes while a stroke grows. Owed-to/shared with slop-animator
 - `ink-brush.ts` — full redraw, width-batched runs, dwell swell (Pool); translucent → opaque scratch composited once, only its `rangeBox`
