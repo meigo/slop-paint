@@ -220,6 +220,32 @@ try {
   assert.equal(await page.locator(".layer-item").count(), 2);
   console.log("ok   delayed clipboard import leaves the replacement document untouched");
 
+  await page.evaluate(() => {
+    delete window.releaseClipboard;
+  });
+  await menu(/^Import image from clipboard/);
+  await page.waitForFunction(() => !!window.releaseClipboard);
+  await page.evaluate(() => window.releaseClipboard());
+  await page.waitForFunction(() => document.querySelectorAll(".layer-item").length === 3);
+  await page.keyboard.press("Control+z");
+  await page.waitForFunction(() => document.querySelectorAll(".layer-item").length === 2);
+  console.log("ok   clipboard import adds one layer and one undo removes it");
+
+  await page.evaluate(() => {
+    navigator.clipboard.read = async () => [
+      {
+        types: ["image/png"],
+        getType: async () => {
+          throw new Error("clipboard data unavailable");
+        },
+      },
+    ];
+  });
+  await menu(/^Import image from clipboard/);
+  await page.getByText(/Can't read the clipboard.*clipboard data unavailable/).waitFor();
+  assert.equal(await page.locator(".layer-item").count(), 2);
+  console.log("ok   unavailable clipboard data leaves the layer stack intact");
+
   // Simulate the desktop pickers, including an explicit selection of the original.
   const risky = writePsd({
     width: 8,
