@@ -312,6 +312,7 @@ server and use a disposable browser profile, keeping your saved drawings separat
 npx playwright install webkit
 node tools/document-smoke.mjs
 npm run test:ipad
+npm run bench:compositor
 ```
 
 - The document checks cover autosave recovery, failed writes, competing file opens, PSD overwrite
@@ -320,3 +321,7 @@ npm run test:ipad
 - The iPad checks exercise drawing, gestures, layers, file operations and both screen orientations.
   Screenshots go to `test-results/ipad/`. Test Pencil pressure, palm rejection and memory limits
   on a physical iPad.
+- The compositor benchmark redraws six layers at 2048 × 1536 in desktop WebKit and checks each
+  result against a full redraw. It reports median and p90 times over 15 draws after two warmups.
+  The read sizes count RGBA bytes requested from layer canvases through `getImageData`. Browser
+  and GPU copies are outside that count. Compare runs on the same machine under similar load.

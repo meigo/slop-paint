@@ -14,7 +14,8 @@ function canvas() {
     beginPath: vi.fn(),
     rect: vi.fn(),
     clip: vi.fn(),
-    getImageData: () => ({ data: [1, 2, 3, 255] }),
+    putImageData: vi.fn(),
+    getImageData: vi.fn(() => ({ data: [1, 2, 3, 255] })),
   };
   return { width: 64, height: 64, getContext: () => ctx } as unknown as HTMLCanvasElement;
 }
@@ -111,4 +112,37 @@ it("cancels a queued frame on teardown even when its id is zero", () => {
   renderer.schedule();
   renderer.dispose();
   expect(cancelAnimationFrame).toHaveBeenCalledWith(0);
+});
+
+it("draws untinted layers directly under the clip at half coverage", () => {
+  const { layers, ctx } = setup();
+  const layer = layers.createLayer();
+  layers.tree = [layer];
+  layers.composite({ x0: 0, y0: 8, x1: 64, y1: 40 });
+  expect(ctx.rect).toHaveBeenCalledWith(0, 8, 64, 32);
+  expect(ctx.clip).toHaveBeenCalledOnce();
+  expect(ctx.drawImage).toHaveBeenCalledWith(layer.canvas, 0, 0);
+  expect(layer.ctx.getImageData).not.toHaveBeenCalled();
+  layers.composite({ x0: 0, y0: 8, x1: 64, y1: 39 });
+  expect(layer.ctx.getImageData).toHaveBeenCalledWith(0, 8, 64, 31);
+});
+
+it("bounds tinted reads and covers the final partial strip at the correct offset", () => {
+  const { layers, ctx } = setup();
+  layers.docWidth = 2050;
+  layers.docHeight = 1100;
+  const layer = layers.createLayer();
+  layer.tint = "#824456";
+  layers.tree = [layer];
+  layers.composite({ x0: 1, y0: 9, x1: 2049, y1: 1040 });
+  expect(vi.mocked(layer.ctx.getImageData).mock.calls).toEqual([
+    [1, 9, 2048, 512],
+    [1, 521, 2048, 512],
+    [1, 1033, 2048, 7],
+  ]);
+  expect(vi.mocked(ctx.drawImage).mock.calls.map((call) => call.slice(1))).toEqual([
+    [1, 9],
+    [1, 521],
+    [1, 1033],
+  ]);
 });

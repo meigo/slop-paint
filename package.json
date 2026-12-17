@@ -11,6 +11,7 @@
     "deploy": "npm run build && wrangler deploy",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench:compositor": "node tools/compositor-bench.mjs",
     "test:ipad": "node tools/ipad-smoke.mjs",
     "lint": "eslint src/",
     "check": "svelte-check",

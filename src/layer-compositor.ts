@@ -7,6 +7,9 @@ import { drawTinted, fillTint } from "./tint";
 /** How long the tint scratch may sit unused before it is let go (`LayerManager.tinted`). */
 const SCRATCH_IDLE_MS = 2000;
 
+// One RGBA read and its matching scratch canvas are each at most 4 MiB at supported widths.
+const MAX_STRIP_PIXELS = 1024 * 1024;
+
 type Scene = Pick<
   LayerManager,
   | "tree"
@@ -376,6 +379,13 @@ export class LayerCompositor {
             base.width === w &&
             base.height === h
           ) {
+            // Safari can copy a whole CPU-backed layer even for a subrect. When we need
+            // at least half of it anyway, draw directly under the existing clip and avoid a second
+            // large copy through JS. Keep tints local to avoid a document-sized tint cache.
+            if (!node.tint && rect.w * rect.h >= 0.5 * w * h) {
+              ctx.drawImage(base, 0, 0);
+              continue;
+            }
             // Safari copies a CPU-backed (`willReadFrequently`) canvas WHOLE when it is drawn
             // from, whatever part is asked for and whether it changed or not: ~20 ms per
             // 4000×6000 layer, every frame, on a Mac and an iPad (Safari 27.2, 2026-11-04;
@@ -389,12 +399,16 @@ export class LayerCompositor {
             // was, WebKit drew later layers' parts in place of earlier ones — the screen went
             // stale through undo, redo and the eraser (tried in the 2026-11-11 review, reverted).
             const ps = (this.partScratch ??= document.createElement("canvas"));
-            ps.width = rw;
-            ps.height = rh;
-            const pc = ps.getContext("2d")!;
-            pc.putImageData(node.ctx.getImageData(x, y, rw, rh), 0, 0);
-            if (node.tint) fillTint(pc, rw, rh, node.tint);
-            ctx.drawImage(ps, x, y);
+            const rows = Math.max(1, Math.floor(MAX_STRIP_PIXELS / rw));
+            for (let top = y; top < y + rh; top += rows) {
+              const height = Math.min(rows, y + rh - top);
+              ps.width = rw;
+              ps.height = height;
+              const pc = ps.getContext("2d")!;
+              pc.putImageData(node.ctx.getImageData(x, top, rw, height), 0, 0);
+              if (node.tint) fillTint(pc, rw, height, node.tint);
+              ctx.drawImage(ps, x, top);
+            }
             continue;
           }
           let source = floated ? this.withFloat(node, float!, base) : base;
