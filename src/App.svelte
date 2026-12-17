@@ -34,7 +34,6 @@
     LayerManager,
     adjacentRow,
     canvasBacked,
-    isWithin,
     layersToMove,
     topSelection,
     type Layer,
@@ -110,8 +109,9 @@
   import { clampPanelWidth, panelBesideToolOptions } from "./panel-layout";
   import { isTextEntry } from "./lib/text-entry";
   import { createDocumentController } from "./document/document-controller";
-  import { Selection, type SelectionRect } from "./selection";
-  import { MESH_MIN, meshStepBlock } from "./mesh-size";
+  import { Selection } from "./selection";
+  import { createSelectionController } from "./selection-controller";
+  import { MESH_MIN } from "./mesh-size";
   import { placeExternalImage, REFERENCE_OPACITY } from "./paste";
   import { createFileController } from "./document/file-controller";
   import { DocumentSession } from "./document/document-session";
@@ -233,13 +233,6 @@
       layers.composite(part);
     });
   }
-
-  // --- Selection state ---
-  let preSelectionSnapshot: ImageData | null = null;
-  /** The layer a float was lifted from (or pasted onto): Apply draws back onto IT and Cancel
-   *  restores IT, whichever layer is active by then (see the effect that applies it on a switch). */
-  let floatLayer: Layer | null = null;
-  let selectionMode: "create" | "drag" | null = null;
 
   // --- Drawing state ---
   /** The open stroke's "before" pixels, tile by tile as it reaches them (see `StrokeBackup`). */
@@ -834,119 +827,44 @@
     history.redo();
   }
 
-  /**
-   * Enter free transform mode (scale/rotate/skew handles). From 'selected',
-   * lifts pixels into a floating canvas. No-op if already transforming/warping
-   * or if there's nothing to transform.
-   */
-  /** Nothing selected: the transform actions take the whole active layer, as Photoshop's Ctrl+T —
-   *  a marquee around its pixels, so the handles hug the art rather than the page. False (and says
-   *  why) when there is nothing it could take. A reference is left to its own handles. */
-  function selectLayerContent(): boolean {
-    if (!selection || !layers) return false;
-    if (selection.active) return true;
-    const layer = layers.active;
-    if (layers.activeIsGroup) return (flashStatus(GROUP_SELECTED), false);
-    if (layer.ref) return false;
-    if (layers.isLocked(layer)) return (flashStatus("Layer is locked"), false);
-    if (layers.isHidden(layer)) return (flashStatus("Layer is hidden"), false);
-    const b = inkBounds(layer);
-    if (!b) return (flashStatus("The layer is empty — nothing to transform"), false);
-    const s = layer.canvas.width / app.docWidth; // layer px per doc unit (the pixel ratio)
-    const x = Math.floor(b.x / s);
-    const y = Math.floor(b.y / s);
-    selection.selectRect({
-      x,
-      y,
-      w: Math.ceil((b.x + b.w) / s) - x,
-      h: Math.ceil((b.y + b.h) / s) - y,
-    });
-    return true;
-  }
-
-  function enterFreeTransform() {
-    if (!selection || !layers) return;
-    endGesture();
-    // A reference shows its handles whenever it is active; say why when it can't.
-    if (layers.activeRef) {
-      const why = refHandlesBlock(layers.activeRef);
-      if (why) flashStatus(why);
-      return;
-    }
-    if (!selectLayerContent() || selection.state !== "selected") return;
-    const layer = layers.active;
-    const why = paintBlock(layer);
-    if (why) return flashStatus(why);
-    const dpr = docDpr();
-    preSelectionSnapshot = layers.getSnapshot();
-    floatLayer = layers.active;
-    const lifted = selection.liftPixels(layer.ctx, dpr);
-    if (!lifted) return;
-    selection.beginTransform(lifted);
-    layers.composite();
-  }
-
-  /**
-   * Enter warp/mesh mode at the requested grid resolution.
-   * - From 'selected', lifts pixels and goes straight to warping.
-   * - From 'transforming', initializes the grid from the current matrix.
-   * - From 'warping' at a different density, resamples (preserves edits via bilinear).
-   */
-  function enterWarp(rows: number, cols: number) {
-    if (!selection || !layers) return;
-    endGesture();
-    if (refTransform || layers.activeRef) {
-      return flashStatus("A reference moves, scales and rotates only — Bake it to warp it");
-    }
-    if (!selectLayerContent()) return;
-    if (selection.state === "selected") {
-      // A marquee kept from another layer: nothing to lift from a group row (the active layer then
-      // falls back to Background), a locked or a hidden layer — as a drag inside it refuses.
-      const layer = layers.active;
-      const why = paintBlock(layer);
-      if (why) return flashStatus(why);
-      const dpr = docDpr();
-      preSelectionSnapshot = layers.getSnapshot();
-      floatLayer = layers.active;
-      const lifted = selection.liftPixels(layer.ctx, dpr);
-      if (!lifted) return;
-      selection.beginTransform(lifted);
-      layers.composite();
-    }
-    if (selection.state === "transforming") {
-      selection.beginWarp(rows, cols);
-    } else if (selection.state === "warping") {
-      // W / M / Distort / Mesh while warping: finer carries the bends over, coarser would average
-      // them away (a 5×5 bent mesh went to 2×2 on W), so it is refused once a point has moved —
-      // the same rule as the mesh stepper's −.
-      if (rows < selection.warpRows && !selection.warpUntouched)
-        return flashStatus(
-          `${rows === 2 ? "Distort" : "Mesh"} — only before you bend it: fewer points would lose the bends`,
-        );
-      selection.densifyWarp(rows, cols);
-    }
-  }
-
-  /**
-   * W / M: the Distort / Mesh buttons of the Select row, through the same checks — so with
-   * no marquee they take the whole layer, and a group row, a locked or hidden layer say why. A float
-   * lives on Select only (its Apply/Cancel are in their row; a tool switch applies it), so
-   * from another tool they act only on a marquee, switching to Select first as Paste does. They
-   * used to lift a float under the Brush, Fill or Outline, whose strokes then drew into the hole
-   * (undo lost the art), and lifted from Background with a group row selected (2026-10-17 review).
-   */
-  function warpFromKey(n: number) {
-    if (!selection || !layers) return;
-    const tool = app.currentTool;
-    if (tool !== "select") {
-      if (refTransform) return enterWarp(n, n); // says a reference doesn't warp
-      if (selection.state !== "selected") return;
-      const why = paintBlock(layers.active) || (layers.active.ref ? REF_PAINT_REFUSED : "");
-      if (why) return flashStatus(why);
-      setTool("select");
-    }
-    enterWarp(n, n);
-  }
+  const transforms = createSelectionController({
+    get layers() {
+      return layers;
+    },
+    get selection() {
+      return selection;
+    },
+    get refPaintRefused() {
+      return REF_PAINT_REFUSED;
+    },
+    endGesture,
+    paintBlock,
+    inkBounds,
+    refHandlesBlock,
+    storeRefPlacement,
+    canPaste,
+    scheduleComposite,
+    bumpLayerVersion,
+    selecting: () => gesture?.kind === "select",
+    selectTool: () => setTool("select"),
+    hasRefHandles: () => !!refTransform,
+    clearOutline() {
+      if (outlineActive()) cancelOutline();
+    },
+  });
+  const {
+    selectAll,
+    deselect,
+    deleteBlock,
+    deleteSelection,
+    startPasteFloat,
+    enterFreeTransform,
+    enterWarp,
+    warpFromKey,
+    resolveFloat,
+    flipSelection,
+    stepMesh,
+  } = transforms;
 
   function clearLayer() {
     if (!layers) return;
@@ -987,15 +905,7 @@
         layer.ctx.putImageData(preview, 0, 0);
       }
     }
-    if (!selection?.hasFloating) return fn();
-    const layer = floatLayer ?? layers.active;
-    const snap = layers.snapshotOf(layer);
-    selection.renderFloatingTo(layer.ctx);
-    try {
-      return fn();
-    } finally {
-      layers.restoreTo(layer, snap);
-    }
+    return transforms.withFloatApplied(fn);
   }
 
   let workspaceBusy = $state(false);
@@ -1006,7 +916,7 @@
     gestureActive: () => !!gesture,
     endGesture,
     previewOpen: () => !!(textDialog || filterDialog),
-    floatingId: () => (selection?.hasFloating && layers ? (floatLayer ?? layers.active).id : null),
+    floatingId: transforms.floatingId,
     withPendingResolved,
     load: (buffer): boolean => documents.loadAutosaveBuffer(buffer),
     dialog: (value) => (restoreDialog = value),
@@ -1505,59 +1415,7 @@
     if (g.kind === "select") {
       const p = points[points.length - 1];
 
-      if (points.length === 1 && !done) {
-        const handle = selection.hitTest(p.x, p.y);
-        if (layer.ref) {
-          // A reference without handles (loading, locked or hidden) can't be selected from.
-          flashStatus(refHandlesBlock(layer) || REF_PAINT_REFUSED);
-          return;
-        } else if (selection.state === "selected" && handle === "move" && paintBlock(layer)) {
-          flashStatus(paintBlock(layer)); // nothing to lift from a group, a locked or hidden layer
-        } else if (selection.state === "selected" && handle === "move") {
-          // First drag inside a fresh selection: lift pixels and enter transform mode.
-          preSelectionSnapshot = layers.getSnapshot();
-          floatLayer = layers.active;
-          const lifted = selection.liftPixels(layer.ctx, dpr);
-          if (lifted) {
-            selection.beginTransform(lifted);
-            layers.composite();
-            selectionMode = "drag";
-            selection.startDrag("move", p.x, p.y);
-          }
-        } else if (
-          (selection.state === "transforming" || selection.state === "warping") &&
-          handle
-        ) {
-          selectionMode = "drag";
-          selection.startDrag(handle, p.x, p.y);
-        } else {
-          // Outside any selection (or idle) → start a new one.
-          if (selection.hasFloating) selection.commit();
-          else if (selection.active) selection.cancel();
-          selectionMode = "create";
-          // From the tool's shape, not a stored mode: a reference's handles (pasteFloat) set it to
-          // rect, and a reload restored the Lasso tool without it — lasso drags made rectangles.
-          selection.mode = app.selectShape;
-          selection.startCreate(p.x, p.y);
-        }
-      } else if (!done) {
-        if (selectionMode === "create") selection.updateCreate(p.x, p.y);
-        else if (selectionMode === "drag") selection.updateDrag(p.x, p.y);
-      } else {
-        // The pointerup sample is not a move event; skipping it left the handle or marquee edge
-        // where the last move landed, short of the Pencil.
-        if (selectionMode === "create") selection.updateCreate(p.x, p.y);
-        else if (selectionMode === "drag") selection.updateDrag(p.x, p.y);
-        if (selectionMode === "create") selection.endCreate();
-        // A drag of a lifted selection drew from the drag's copies (`compositeLive`): end it in an
-        // ordinary redraw, which lets them go (up to three document-sized canvases, kept until
-        // some other redraw otherwise — 2026-11-11 review).
-        const floatDrag = selectionMode === "drag" && selection.hasFloating;
-        selection.endDrag();
-        selectionMode = null;
-        if (floatDrag) scheduleComposite();
-      }
-
+      transforms.pointer(p, points.length === 1 && !done, done);
       canvasClipEl.style.cursor = selection.getCursor(selection.hitTest(p.x, p.y));
       return;
     }
@@ -2485,15 +2343,7 @@
   // explicit Esc / ✗ / undo discards it, or its layer being deleted (nowhere left to apply it).
   $effect(() => {
     void app.layerVersion;
-    untrack(() => {
-      if (!selection?.hasFloating || !floatLayer || layers.activeId === floatLayer.id) return;
-      if (!layers.findLayer(floatLayer.id)) return selection.cancel();
-      // Said out loud, so the switch doesn't apply it silently (undo takes it back).
-      const name = floatLayer.name;
-      if (gesture?.kind === "select") endGesture(); // a drag on the float ends with it
-      selection.commit();
-      flashStatus(`Applied the transform to ${name} — undo to take it back`);
-    });
+    untrack(transforms.onLayerChange);
   });
 
   // The preview belongs to the layer it started on: selecting another layer (which add, duplicate
@@ -2554,25 +2404,6 @@
     if (e.type === "pointerover" && el === hintSource) return;
     hintSource = el;
     app.statusHint = el?.getAttribute("title") ?? "";
-  }
-
-  /** Mirror the selection. A plain selection is lifted first (same as Free transform), so the flip
-   *  shows as a float with handles; lift + commit stay one undo step. */
-  function flipSelection(axis: "h" | "v") {
-    if (!selection) return;
-    endGesture();
-    if (layers.activeRef) {
-      if (!refTransform) return enterFreeTransform(); // says why there are no handles
-      selection.flip(axis);
-      storeRefPlacement();
-      return;
-    }
-    if (!selectLayerContent()) return;
-    if (selection.state === "selected") enterFreeTransform();
-    selection.flip(axis);
-    // An ordinary redraw, not the float's own (`compositeLive`): nothing follows a flip to let go
-    // of a drag's copies — up to three document-sized canvases stayed allocated.
-    scheduleComposite();
   }
 
   function toggleKeepProportions() {
@@ -2658,16 +2489,6 @@
     return !!selection?.warpUntouched;
   });
 
-  /** Row 2's − / +: a mesh one point finer or coarser a side (coarser only while unbent). */
-  function stepMesh(dir: 1 | -1) {
-    if (!selection || selectionState !== "warping" || !warpIsMesh) return;
-    const why = meshStepBlock(selection.warpRows, dir, selection.warpUntouched);
-    if (why) return flashStatus(`Mesh — ${why}`);
-    const n = selection.warpRows + dir;
-    endGesture(); // a point held by the pen ends where it got to (as W/M do)
-    selection.densifyWarp(n, n);
-    scheduleComposite();
-  }
   const refActive = $derived.by(() => {
     void app.layerVersion;
     void app.selectionVersion;
@@ -2690,38 +2511,6 @@
   });
 
   // --- Selection and clipboard ---
-
-  function selectAll() {
-    if (!selection) return;
-    endGesture();
-    if (selection.hasFloating) selection.commit(); // as starting a new marquee does
-    selection.selectRect({ x: 0, y: 0, w: app.docWidth, h: app.docHeight });
-  }
-
-  function deselect() {
-    endGesture();
-    if (selection?.state === "selected") selection.cancel();
-  }
-
-  function deleteBlock(layer: Layer) {
-    return paintBlock(layer) || (layer.ref ? REF_PAINT_REFUSED : "");
-  }
-
-  function deleteSelection() {
-    endGesture();
-    if (!selection || selection.state !== "selected" || !layers) return;
-    if (outlineActive()) cancelOutline();
-    const layer = layers.active;
-    const why = deleteBlock(layer);
-    if (why) return flashStatus(why);
-    const dpr = docDpr();
-    const before = layers.getSnapshot();
-    selection.clearRegion(layer.ctx, dpr);
-    selection.cancel(); // drop the marquee
-    if (!pushPixelEdit(layers, layer, before)) return;
-    layers.composite();
-    bumpPixelVersion(layer.id);
-  }
 
   /** The Filter and text dialogs preview INTO the layers with no undo step until OK. A paste or
    *  import is async (a fetched image URL, a decode) and can land while one is open: its snapshot
@@ -2759,30 +2548,6 @@
   const { copySelection, cutSelection, pasteFromMenu, importReferenceFromClipboard, handlePaste } =
     clipboard;
   $effect(() => clipboard.watchBeforePaste());
-
-  /** Float `pixels` at `rect` on the active layer with transform handles; Enter/Esc resolves it. */
-  function startPasteFloat(pixels: HTMLCanvasElement, rect: SelectionRect): boolean {
-    if (!selection || !layers) return false;
-    if (!canPaste()) return false;
-    const why = paintBlock(layers.active);
-    if (why) return (flashStatus(why), false);
-    if (layers.active.ref) {
-      flashStatus("This layer is a reference — pick a drawing layer to paste onto");
-      return false;
-    }
-    // Leaving a float applies it (undoable; Cancel isn't). setTool only does that when the tool
-    // CHANGES, so on Select the float was cancelled below and a transform was lost.
-    // A press still down (a marquee being drawn on Select, where setTool below changes nothing)
-    // finishes first: its later events would act on the float.
-    endGesture();
-    if (selection.hasFloating) selection.commit();
-    setTool("select");
-    if (selection.active) selection.cancel(); // a plain marquee
-    preSelectionSnapshot = layers.getSnapshot(); // commit pushes it; cancel restores it (no-op)
-    floatLayer = layers.active;
-    selection.pasteFloat(pixels, rect);
-    return true;
-  }
 
   // --- Filters (Filter menu) ---
   // One-off, not live: the dialog previews INTO the layers (re-run from a snapshot of each one's
@@ -3506,13 +3271,6 @@
     bumpLayerVersion();
   }
 
-  /** Enter/Esc and ✓/✗: apply or cancel the selection. */
-  function resolveFloat(apply: boolean) {
-    if (!selection) return;
-    if (apply) selection.commit();
-    else selection.cancel();
-  }
-
   /** A FILE dragged over or dropped anywhere is refused: the browser's own drop opened it in the
    *  tab in the app's place, unsaved work and all (slop-vector-editor's report). Dragged text
    *  still drops into a field. Use File ▸ Open / Import image… instead. */
@@ -3566,48 +3324,11 @@
       else bumpLayerVersion(); // several thumbnails
     });
 
-    // Selection callbacks
-    selection.onCommit = () => {
-      const layer = floatLayer ?? layers.active;
-      const before = preSelectionSnapshot;
-      preSelectionSnapshot = null;
-      floatLayer = null;
-      // A lift lying where it was lifted goes back exactly as it was: drawn back, a lasso's copy
-      // faded the art along its outline (`liftUntouched`).
-      if (before && selection.liftUntouched) layers.restoreTo(layer, before);
-      else selection.renderFloatingTo(layer.ctx);
-      // Applying an untouched lift changes nothing: no empty undo step (an import applied as it
-      // landed made the next undo appear to do nothing).
-      if (before) pushPixelEdit(layers, layer, before);
-      layers.composite();
-      bumpLayerVersion();
-    };
-
-    selection.onCancel = () => {
-      const layer = floatLayer ?? layers.active;
-      floatLayer = null;
-      if (preSelectionSnapshot) {
-        layers.restoreTo(layer, preSelectionSnapshot);
-        preSelectionSnapshot = null;
-        layers.composite();
-        bumpLayerVersion();
-      }
-    };
-
+    transforms.bind();
     selection.onChange = () => {
       if (refTransform) scheduleRefRender();
       else scheduleComposite(null, true);
     };
-    // A lifted selection is drawn by the compositor, inside its layer — in its place in the stack,
-    // with its opacity and blend mode (the overlay only holds the handles). A reference's handles
-    // (`handlesOnly`) float nothing: the reference redraws itself.
-    // Keyed on `floatLayer`, which every lift/paste sets and Apply/Cancel clear BEFORE they redraw:
-    // at Apply the float is already drawn into its layer while `hasFloating` is still true, so
-    // falling back to the active layer here drew it twice (a one-frame darkening on every Apply).
-    layers.floatPreview = () =>
-      floatLayer && selection.hasFloating && !selection.handlesOnly
-        ? { layerId: floatLayer.id, render: (c) => selection.renderFloatingTo(c) }
-        : null;
 
     selection.onStateChange = () => {
       bumpSelectionVersion();
@@ -4017,16 +3738,7 @@
             if (selection?.hasFloating) resolveFloat(true);
             if (outlineActive()) cancelOutline();
           }}
-          beforeShut={(id) => {
-            // A float lifted from a layer being locked or hidden is applied first, with a word: it
-            // was applied into the locked or hidden layer later (an edit the lock should refuse).
-            if (!selection?.hasFloating || !floatLayer) return;
-            if (!isWithin(layers.tree, floatLayer.id, id)) return;
-            const name = floatLayer.name;
-            endGesture();
-            resolveFloat(true);
-            flashStatus(`Applied the transform to ${name} first — undo to take it back`);
-          }}
+          beforeShut={transforms.beforeShut}
         />
       </div>
     {/if}
