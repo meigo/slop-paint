@@ -8,7 +8,7 @@ slop-animator, sharing its brush engines, selection tools and look.
 **▶ Try it: [slop-paint.meigo.workers.dev](https://slop-paint.meigo.workers.dev)** — on an iPad,
 use Share → Add to Home Screen for a full-screen app.
 
-Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, tested with Vitest.
+Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, tested with Vitest and Playwright WebKit.
 
 ## Features
 
@@ -130,7 +130,8 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 - A transform belongs to the layer it came from: picking another layer applies it there first, and
   says so
 - Copy, cut, paste and delete — including copying a transformed or warped selection as shown.
-  Copies also go to the system clipboard as PNG; an image pasted from another app becomes a reference
+  Copies also go to the system clipboard as PNG. Paste uses the internal copy when the dimensions
+  and pixels match, preserving its position and resolution. A different image becomes a reference
 - Every selection action is on the Select toolbar row; with another tool active, an amber
   **Deselect** chip shows while a selection limits it
 
@@ -191,7 +192,8 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 **Undo**
 
 - One undo stack for the whole document — strokes, fills, transforms, layer edits, renames,
-  visibility, opacity and locks — 50 steps or 256 MiB of snapshots and detached layers across undo and redo. The immediate reverse action stays available even if it exceeds the budget.
+  visibility, opacity and locks — 50 steps or 256 MiB of snapshots and detached layers across undo
+  and redo. The immediate reverse action stays available even if it exceeds the budget.
 
 **View**
 
@@ -206,8 +208,12 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 **Files**
 
 - A **project name** (set in New, or in the Document menu) names the saved and exported files
+- New documents and opened images or PSDs can be up to 8192 pixels per side. Large PSDs can
+  trigger a memory warning before the layers are decoded.
 - **Document ▸ Resize…**: scale the whole drawing to a new size, or crop / extend the canvas around
-  it at an anchor; **Keep ratio** fills in the other side as you type
+  it at an anchor. **Keep ratio** fills in the other side as you type. Resize and Sharp layers
+  keep the original layers until the replacements are ready, so they temporarily need more memory.
+  A successful change of size or resolution clears undo history.
 - **PSD is the project format** — save and open round-trip the layer tree, names, opacity, visibility,
   layer and group locks, alpha locks, tints, groups, reference Smart Objects and text layers, and open PSDs from Photoshop, GIMP and others
 - **File ▸ Open** also takes an image (PNG, JPEG, WebP, …): it starts a new document at the image's
@@ -226,13 +232,14 @@ Built with **Svelte 5 (runes) + TypeScript + Vite + Tailwind 4** on Canvas2D, te
 - **Autosave** to the browser (IndexedDB) a few seconds after each change — waiting while you draw —
   and when the tab is hidden, restored on the next visit. It also keeps copies from up to 15
   minutes back: **File ▸ Restore autosave…**. New, Open and restoring an older copy first save the
-  drawing you leave as one of those copies. If that save fails, the current drawing stays open. If startup recovery fails, autosave pauses until
+  drawing you leave as one of those copies. If that save fails, the current drawing stays open.
+  If startup recovery fails, autosave pauses until
   you create, open or restore a document and the earlier copy has been set aside safely
 - If the layers ever come back **blank** (an iPad can reclaim the memory of an app left in the
   background), autosave stops before it overwrites the saved copy and offers to restore it. The
   Document menu shows how much memory the layers take, and warns on iPad when it's a lot
 - **Edit ▸ Settings ▸ Sharp layers** keeps layers at the screen's pixel density (rounded to a whole 2× or 3×): crisper when
-  zoomed in, 4× the memory. Off by default on iPad; files are saved at document pixels either way
+  zoomed in, 4× the layer memory at 2× and 9× at 3×. Off by default on iPad; files are saved at document pixels either way
 - On iPad/iPhone, **File ▸ Save to Files…** and both exports go through the share sheet (pick
   Save to Files there); in the Home Screen app, Save does too
 - On iPad, Share → Add to Home Screen runs it full-screen as an app
@@ -272,6 +279,9 @@ layer; from another tool they warp the selection and switch to Select.
 
 ## Getting started
 
+Use Node.js 22.22.1 or later with npm. The pre-commit hook uses `lint-staged`, which requires
+at least that version.
+
 ```bash
 npm install
 npm run dev        # http://localhost:5173
@@ -283,8 +293,8 @@ npm run dev:lan    # also on your local network, to try it on an iPad
 ```bash
 npm run build        # svelte-check + tsc + production build
 npm run test         # Vitest, once (test:watch to keep watching)
-npm run test:ipad    # the app in WebKit at iPad size with touch (first: npx playwright install webkit)
-npm run lint         # ESLint
+npm run preview      # serve the production build locally
+npm run lint         # ESLint for src/
 npm run check        # svelte-check
 npm run format       # Prettier (format:check to only check)
 npm run deploy       # build, then deploy to Cloudflare Workers (static assets only)
@@ -292,3 +302,21 @@ node tools/make-icons.mjs  # regenerate the PNG icons from public/favicon.svg
 ```
 
 A pre-commit hook runs ESLint and Prettier on staged files.
+
+### Browser tests
+
+Install WebKit once, then run either check from the project root. Both start their own local
+server and use a disposable browser profile, keeping your saved drawings separate.
+
+```sh
+npx playwright install webkit
+node tools/document-smoke.mjs
+npm run test:ipad
+```
+
+- The document checks cover autosave recovery, failed writes, competing file opens, PSD overwrite
+  protection, resize rollback, clipboard handling, blend modes and redo memory. The test deliberately
+  triggers two console errors for a corrupt autosave and a failed write.
+- The iPad checks exercise drawing, gestures, layers, file operations and both screen orientations.
+  Screenshots go to `test-results/ipad/`. Test Pencil pressure, palm rejection and memory limits
+  on a physical iPad.
